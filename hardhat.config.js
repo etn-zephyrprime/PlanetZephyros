@@ -116,6 +116,22 @@ module.exports = {
           evmVersion: "london",
         },
       },
+      "contracts/premium/mocks/ArgusV2Upgraded.sol": {
+        version: SOLC_VERSION,
+        settings: {
+          optimizer: { enabled: true, runs: 200 },
+          viaIR: true,
+          evmVersion: "london",
+        },
+      },
+      "contracts/premium/mocks/ReentrantCaller.sol": {
+        version: SOLC_VERSION,
+        settings: {
+          optimizer: { enabled: true, runs: 200 },
+          viaIR: true,
+          evmVersion: "london",
+        },
+      },
     },
   },
   networks: {
