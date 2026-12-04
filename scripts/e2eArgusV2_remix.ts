@@ -4,8 +4,9 @@
 // Before running:
 //  1. Set PROXY below to the deployed ArgusV2 proxy address.
 //  2. In "Deploy & Run Transactions", set Environment to "Injected Provider - MetaMask" on Electroneum Testnet.
-//     Import the operator's key into MetaMask, and set OPERATOR_INDEX to its position in the accounts list.
-//     The buyer (BUYER_INDEX, default 0) needs testnet ETN for three native PnL periods plus gas.
+//     Select the OPERATOR account in MetaMask. The script signs every step with the connected account, so it
+//     must be the configured operator. It also buys the periods, so it needs testnet ETN for three
+//     native PnL periods (10,000 ETN each) plus gas.
 //  3. Compile ArgusV2.sol and ArgusV2Proxy.sol with 0.8.24, optimization (200 runs), viaIR, london.
 //  4. Right click this file in the file explorer -> "Run". Results print to the terminal.
 // Minimum outputs are 1 because the testnet router is a fixed-rate mock. Use live quotes on mainnet.
@@ -13,8 +14,6 @@
 import { ethers } from 'ethers'
 
 const PROXY: string = '' // deployed ArgusV2 proxy address
-const BUYER_INDEX: number = 0
-const OPERATOR_INDEX: number = 1
 
 const NATIVE: string = ethers.constants.AddressZero
 const ZERO_NODE: string = ethers.constants.HashZero
@@ -64,16 +63,15 @@ const findEvent = (receipt: any, iface: ethers.utils.Interface, name: string): a
     assert(PROXY !== '', 'set PROXY at the top of this script')
 
     const web3 = new ethers.providers.Web3Provider(web3Provider)
-    const buyer = web3.getSigner(BUYER_INDEX)
-    const operator = web3.getSigner(OPERATOR_INDEX)
-    const buyerAddress = await buyer.getAddress()
-    const argus = new ethers.Contract(PROXY, ABI_ARGUS_PARTS, buyer)
-    const argusOp = argus.connect(operator)
+    const signer = web3.getSigner()
+    const buyerAddress = await signer.getAddress()
+    const argus = new ethers.Contract(PROXY, ABI_ARGUS_PARTS, signer)
+    const argusOp = argus
     const iface = argus.interface
 
-    assert((await argus.operator()) === (await operator.getAddress()), 'OPERATOR_INDEX is not the configured operator')
+    assert((await argus.operator()) === buyerAddress, 'the connected MetaMask account is not the configured operator')
 
-    const router = new ethers.Contract(await argus.swapRouter(), ABI_ROUTER, buyer)
+    const router = new ethers.Contract(await argus.swapRouter(), ABI_ROUTER, signer)
     const weth: string = await router.WETH()
     const core: string = await argus.coreToken()
 
