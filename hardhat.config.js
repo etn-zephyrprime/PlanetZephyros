@@ -1,4 +1,5 @@
 require("@nomicfoundation/hardhat-toolbox");
+require("@openzeppelin/hardhat-upgrades");
 require("dotenv").config();
 
 const { subtask, vars } = require("hardhat/config");
@@ -91,6 +92,15 @@ module.exports = {
       // this contract's own logic needs nothing newer than London, so it gets the same override
       // rather than risking a PUSH0/MCOPY opcode from the default cancun target.
       "contracts/premium/PremiumSubscription.sol": {
+        version: SOLC_VERSION,
+        settings: {
+          optimizer: { enabled: true, runs: 200 },
+          viaIR: true,
+          evmVersion: "london",
+        },
+      },
+      // ArgusV2 (UUPS PnL statement). Same Electroneum testnet constraint (no PUSH0/MCOPY), so London target.
+      "contracts/premium/ArgusV2.sol": {
         version: SOLC_VERSION,
         settings: {
           optimizer: { enabled: true, runs: 200 },
