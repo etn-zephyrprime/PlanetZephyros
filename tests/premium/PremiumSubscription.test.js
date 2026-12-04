@@ -35,7 +35,7 @@ describe("PremiumSubscription", function () {
     const MockNameWrapperLite = await ethers.getContractFactory("MockNameWrapperLite");
     const nameWrapper = await MockNameWrapperLite.deploy();
 
-    const PremiumSubscription = await ethers.getContractFactory("PremiumSubscription");
+    const PremiumSubscription = await ethers.getContractFactory("PlanetZephyrosPnLStatement");
     const premium = await PremiumSubscription.deploy(deployer.address, operator.address, splitWallet.address);
 
     return { deployer, operator, splitWallet, alice, bob, core, router, erevos, marketplace, nameWrapper, premium };
@@ -70,7 +70,7 @@ describe("PremiumSubscription", function () {
   describe("constructor", function () {
     it("reverts on zero operator", async function () {
       const [deployer, , splitWallet] = await ethers.getSigners();
-      const PremiumSubscription = await ethers.getContractFactory("PremiumSubscription");
+      const PremiumSubscription = await ethers.getContractFactory("PlanetZephyrosPnLStatement");
       await expect(
         PremiumSubscription.deploy(deployer.address, ethers.ZeroAddress, splitWallet.address)
       ).to.be.revertedWith("Zero operator");
@@ -78,7 +78,7 @@ describe("PremiumSubscription", function () {
 
     it("reverts on zero split destination", async function () {
       const [deployer, operator] = await ethers.getSigners();
-      const PremiumSubscription = await ethers.getContractFactory("PremiumSubscription");
+      const PremiumSubscription = await ethers.getContractFactory("PlanetZephyrosPnLStatement");
       await expect(
         PremiumSubscription.deploy(deployer.address, operator.address, ethers.ZeroAddress)
       ).to.be.revertedWith("Zero split destination");
