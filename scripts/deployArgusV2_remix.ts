@@ -78,6 +78,7 @@ const toCore = (etn: string) =>
     const initData = implementation.interface.encodeFunctionData('initialize', initArgs)
     const proxyContract = await deploy('ArgusV2Proxy', [implementation.address, initData])
     console.log(`Proxy: ${proxyContract.address}`)
+    console.log(`Proxy verification args: implementation ${implementation.address}, initData ${initData}`)
 
     const argus = new ethers.Contract(proxyContract.address, implementation.interface, proxyContract.signer)
     const weth: string = await new ethers.Contract(
