@@ -108,6 +108,14 @@ module.exports = {
           evmVersion: "london",
         },
       },
+      "contracts/premium/ArgusV2Proxy.sol": {
+        version: SOLC_VERSION,
+        settings: {
+          optimizer: { enabled: true, runs: 200 },
+          viaIR: true,
+          evmVersion: "london",
+        },
+      },
     },
   },
   networks: {
