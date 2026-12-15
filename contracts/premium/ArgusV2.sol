@@ -12,6 +12,7 @@ import "../subnames/interfaces/INameWrapperLite.sol";
 import "../subnames/interfaces/IUniswapV2Router02Lite.sol";
 import "../subnames/interfaces/IBurnableERC20.sol";
 import "./interfaces/IMarketplaceLite.sol";
+import "./interfaces/IV3SwapRouterLite.sol";
 
 /// @notice ArgusV2: PlanetZephyros PnL statement V2 (UUPS). Pricing, payments, escrow and memberships
 /// (Phase 2); burn registry, swap routing, split and refund (Phase 3).
@@ -103,7 +104,17 @@ contract ArgusV2 is Initializable, UUPSUpgradeable, OwnableUpgradeable {
     mapping(address => uint256) public pendingBurnByPayToken;
     mapping(address => uint256) public pendingBurnByBurnToken;
 
-    uint256[50] private __gap;
+    // ---- V3 final hop (added in the V3-route upgrade; takes 2 slots from __gap) ----
+
+    /// @notice Uniswap V3 SwapRouter02-style router used for a route's final hop.
+    address public v3Router;
+
+    /// @notice Fee tier of a route's V3 final hop, keyed by pay token then burn token. 0 means the
+    /// route is V2-only (the original behaviour). When non-zero, _swapPaths holds the V2 prefix
+    /// ending at the hop token (or is empty, and the V3 hop starts from the pay token itself).
+    mapping(address => mapping(address => uint24)) public v3HopFee;
+
+    uint256[48] private __gap;
 
     event MembershipPurchased(
         address indexed subscriber,
@@ -149,6 +160,8 @@ contract ArgusV2 is Initializable, UUPSUpgradeable, OwnableUpgradeable {
     event ActivatedDomainDiscountEnabledUpdated(bool enabled);
     event SwapRouterUpdated(address swapRouter);
     event SwapPathUpdated(address indexed payToken, address indexed burnToken, address[] path);
+    event V3RouterUpdated(address v3Router);
+    event V3RouteUpdated(address indexed payToken, address indexed burnToken, address[] v2Path, uint24 v3Fee);
     event DevShareBpsUpdated(uint16 devShareBps);
     event BurnTokensUpdated(address[] tokens, uint16[] bps, BurnMethod[] methods);
     event BurnExecuted(
@@ -419,16 +432,54 @@ contract ArgusV2 is Initializable, UUPSUpgradeable, OwnableUpgradeable {
         require(path[0] == start, "Bad path start");
         require(path[path.length - 1] == burnToken, "Bad path end");
         _swapPaths[payToken][burnToken] = path;
+        delete v3HopFee[payToken][burnToken];
         emit SwapPathUpdated(payToken, burnToken, path);
+    }
+
+    /// @notice Route with a V3 final hop: an optional V2 prefix (fee-on-transfer safe, e.g. [CORE, WETN])
+    /// then one V3 exactInputSingle into burnToken. An empty v2Path makes the V3 hop start from the pay
+    /// token (WETH9 for NATIVE). Calling setSwapPath afterwards turns the route back into V2-only.
+    function setV3Route(address payToken, address burnToken, address[] calldata v2Path, uint24 fee) external onlyOwner {
+        require(v3Router != address(0), "V3 router not set");
+        require(payToken != burnToken, "Pay token equals burn token");
+        require(fee > 0, "Zero fee");
+        if (v2Path.length > 0) {
+            require(swapRouter != address(0), "Router not set");
+            require(v2Path.length >= 2 && v2Path.length <= MAX_SWAP_PATH, "Bad path length");
+            address start = payToken == NATIVE ? IUniswapV2Router02Lite(swapRouter).WETH() : payToken;
+            require(v2Path[0] == start, "Bad path start");
+            require(v2Path[v2Path.length - 1] != burnToken, "V2 prefix ends at burn token");
+            require(v2Path[v2Path.length - 1] != v2Path[0], "V2 prefix loops");
+        }
+        _swapPaths[payToken][burnToken] = v2Path;
+        v3HopFee[payToken][burnToken] = fee;
+        emit V3RouteUpdated(payToken, burnToken, v2Path, fee);
     }
 
     function getSwapPath(address payToken, address burnToken) external view returns (address[] memory) {
         return _swapPaths[payToken][burnToken];
     }
 
+    /// @notice Full route for off-chain quoting. v3Fee == 0 means V2-only (v2Path ends at burnToken);
+    /// otherwise v3TokenIn is the token the V3 hop sells into burnToken.
+    function getSwapRoute(address payToken, address burnToken)
+        external
+        view
+        returns (address[] memory v2Path, uint24 v3Fee, address v3TokenIn)
+    {
+        v2Path = _swapPaths[payToken][burnToken];
+        v3Fee = v3HopFee[payToken][burnToken];
+        if (v3Fee != 0) v3TokenIn = _v3TokenIn(payToken, v2Path);
+    }
+
     function setSwapRouter(address _swapRouter) external onlyOwner {
         swapRouter = _swapRouter;
         emit SwapRouterUpdated(_swapRouter);
+    }
+
+    function setV3Router(address _v3Router) external onlyOwner {
+        v3Router = _v3Router;
+        emit V3RouterUpdated(_v3Router);
     }
 
     function setDevShareBps(uint16 _devShareBps) external onlyOwner {
@@ -551,12 +602,30 @@ contract ArgusV2 is Initializable, UUPSUpgradeable, OwnableUpgradeable {
         internal
         returns (bool ok, uint256 received)
     {
+        IERC20 out = IERC20(burnToken);
+        uint256 before = out.balanceOf(address(this));
+
+        if (v3HopFee[payToken][burnToken] != 0) {
+            if (v3Router == address(0)) return (false, 0);
+            // Both legs run in one self-call, so a failed V3 hop also undoes the V2 prefix and no
+            // intermediate (hop) token is ever left behind in this contract.
+            try this.executeV3Route{value: payToken == NATIVE ? amountIn : 0}(
+                payToken,
+                burnToken,
+                amountIn,
+                minOut,
+                deadline
+            ) {
+                return (true, out.balanceOf(address(this)) - before);
+            } catch {
+                return (false, 0);
+            }
+        }
+
         address[] memory path = _swapPaths[payToken][burnToken];
         if (path.length < 2 || swapRouter == address(0)) return (false, 0);
 
         IUniswapV2Router02Lite router = IUniswapV2Router02Lite(swapRouter);
-        IERC20 out = IERC20(burnToken);
-        uint256 before = out.balanceOf(address(this));
         bool success;
 
         if (payToken == NATIVE) {
@@ -585,6 +654,57 @@ contract ArgusV2 is Initializable, UUPSUpgradeable, OwnableUpgradeable {
 
         if (!success) return (false, 0);
         return (true, out.balanceOf(address(this)) - before);
+    }
+
+    /// @notice Internal step of _trySwap, external only so it can run as an all-or-nothing self-call.
+    /// The V2 prefix takes no per-hop minimum: minOut on the final V3 hop bounds the whole route.
+    function executeV3Route(address payToken, address burnToken, uint256 amountIn, uint256 minOut, uint256 deadline)
+        external
+        payable
+    {
+        require(msg.sender == address(this), "Only self");
+        require(block.timestamp <= deadline, "Expired");
+
+        address[] memory path = _swapPaths[payToken][burnToken];
+        address tokenIn = _v3TokenIn(payToken, path);
+        uint256 hopIn = amountIn;
+        uint256 value;
+
+        if (path.length >= 2) {
+            IERC20 hop = IERC20(tokenIn);
+            uint256 hopBefore = hop.balanceOf(address(this));
+            IUniswapV2Router02Lite router = IUniswapV2Router02Lite(swapRouter);
+            if (payToken == NATIVE) {
+                router.swapExactETHForTokensSupportingFeeOnTransferTokens{value: amountIn}(0, path, address(this), deadline);
+            } else {
+                IERC20(payToken).forceApprove(swapRouter, amountIn);
+                router.swapExactTokensForTokensSupportingFeeOnTransferTokens(amountIn, 0, path, address(this), deadline);
+                IERC20(payToken).forceApprove(swapRouter, 0);
+            }
+            hopIn = hop.balanceOf(address(this)) - hopBefore;
+        } else if (payToken == NATIVE) {
+            value = amountIn; // SwapRouter02 wraps msg.value into WETH9
+        }
+
+        if (value == 0) IERC20(tokenIn).forceApprove(v3Router, hopIn);
+        IV3SwapRouterLite(v3Router).exactInputSingle{value: value}(
+            IV3SwapRouterLite.ExactInputSingleParams({
+                tokenIn: tokenIn,
+                tokenOut: burnToken,
+                fee: v3HopFee[payToken][burnToken],
+                recipient: address(this),
+                amountIn: hopIn,
+                amountOutMinimum: minOut,
+                sqrtPriceLimitX96: 0
+            })
+        );
+        if (value == 0) IERC20(tokenIn).forceApprove(v3Router, 0);
+    }
+
+    function _v3TokenIn(address payToken, address[] memory v2Path) internal view returns (address) {
+        if (v2Path.length >= 2) return v2Path[v2Path.length - 1];
+        if (payToken != NATIVE) return payToken;
+        return v3Router == address(0) ? address(0) : IV3SwapRouterLite(v3Router).WETH9();
     }
 
     function _burnHeld(address token, uint256 amount) internal {

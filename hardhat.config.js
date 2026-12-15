@@ -135,6 +135,17 @@ module.exports = {
     },
   },
   networks: {
+    // Local mainnet fork, only when FORK_URL is set (e.g. scripts/forkTestArgusV3Route.js). Nothing
+    // here touches the real chain: the fork is an in-memory copy, and impersonated signers only exist locally.
+    ...(process.env.FORK_URL
+      ? {
+          hardhat: {
+            chainId: 52014,
+            forking: { url: process.env.FORK_URL },
+            chains: { 52014: { hardforkHistory: { berlin: 0, london: 0, merge: 0, shanghai: 0, cancun: 0 } } },
+          },
+        }
+      : {}),
     electroneumTestnet: {
       url: ELECTRONEUM_TESTNET_RPC_URL,
       chainId: 5201420,
