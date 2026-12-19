@@ -124,6 +124,15 @@ module.exports = {
           evmVersion: "london",
         },
       },
+      // ZephyrosFlashArb (bot executor) + its test mocks: London target, same Electroneum no-PUSH0/MCOPY reason.
+      "contracts/arb/ZephyrosFlashArb.sol": {
+        version: SOLC_VERSION,
+        settings: { optimizer: { enabled: true, runs: 200 }, viaIR: true, evmVersion: "london" },
+      },
+      "contracts/arb/mocks/ArbMocks.sol": {
+        version: SOLC_VERSION,
+        settings: { optimizer: { enabled: true, runs: 200 }, evmVersion: "london" },
+      },
       "contracts/premium/mocks/ReentrantCaller.sol": {
         version: SOLC_VERSION,
         settings: {
