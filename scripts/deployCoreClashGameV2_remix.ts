@@ -28,11 +28,12 @@ const USE_MOCKS: boolean = true // true = testnet mock CORE + mock NFT collectio
 
 const OWNER: string = '0x3Fd2e5B4AC0efF6DFDF2446abddAB3f66B425099'
 const RESOLVER: string = '0x0000000000000000000000000000000000000000' // <- set to the new backend key's address
-// Team and host fee wallets: the same wallet V1 used for both (set 2026-01-21).
-const TEAM_WALLET: string = '0x4Eb4b9Ce208711A0EA1BefF57C83BD66BC563378'
-const HOST_WALLET: string = '0x4Eb4b9Ce208711A0EA1BefF57C83BD66BC563378'
+// Marketing wallet: receives half of every staked fee and 5% of every league pot. REQUIRED.
+// (V1 sent its team + host shares to 0x4Eb4b9Ce208711A0EA1BefF57C83BD66BC563378.)
+// Changeable later with setMarketingWallet.
+const MARKETING_WALLET: string = '' // REQUIRED
 
-const FEE_BPS: number = 500 // 5%, V1's fee. Split 2/5 team, 2/5 host, 1/5 burn. Max 1000.
+const FEE_BPS: number = 400 // 4% of staked pots: half to MARKETING_WALLET, half burned. Max 1000.
 const REVEAL_WINDOW_SECONDS: number = 48 * 3600 // safety net only: the backend reveals within seconds of a join
 
 // CORE stake config. CORE burns on transfer(address(0)), so the burn share is a real supply burn
@@ -48,7 +49,7 @@ const CLUB_FEE_MIN_POT: string = ''
 
 // Weekly league mode: each player pays the entry fee per battle into that token's weekly pot. A battle
 // is always CORE vs CORE or CLUB vs CLUB. ONE leaderboard: the weekly top 3 by wins get 60% / 20% /
-// 10% of EACH pot, the rest goes to LEAGUE_TREASURY ('' = the deployer wallet).
+// 10% of EACH pot, 5% is burned (fixed in the contract) and the last 5% goes to MARKETING_WALLET.
 //
 // Entry fees are VALUE-MATCHED: every league battle costs LEAGUE_ENTRY_USD, in CORE or in CLUB,
 // at the prices your oracle posts. PRICE_KEEPER is the oracle's wallet (a fresh key, like RESOLVER).
@@ -65,7 +66,6 @@ const CLUB_USD_PRICE: string = '' // REQUIRED
 // setLeagueEntryUsd(0). '0' = that token's league closes while matching is off.
 const CORE_LEAGUE_MANUAL_FEE: string = '1'
 const CLUB_LEAGUE_MANUAL_FEE: string = '0'
-const LEAGUE_TREASURY: string = ''
 
 const MAINNET_CORE: string = '0x309B916b3A90cb3E071697Ea9680e9217A30066f'
 const MAINNET_CLUB: string = '0xC9FC4AB00911793D99b5c7Bd01f01203C21D4131'
@@ -90,6 +90,9 @@ const waitTx = async (tx: any) => {
   try {
     if (CLUB_MIN_STAKE === '' || CLUB_FEE_MIN_POT === '' || CORE_USD_PRICE === '' || CLUB_USD_PRICE === '') {
       throw new Error('Set CLUB_MIN_STAKE, CLUB_FEE_MIN_POT, CORE_USD_PRICE and CLUB_USD_PRICE at the top of this script.')
+    }
+    if (!ethers.utils.isAddress(MARKETING_WALLET) || MARKETING_WALLET === ZERO_ADDRESS) {
+      throw new Error('Set MARKETING_WALLET at the top of this script (receives half the staked fee + 5% of league pots).')
     }
     if (PRICE_KEEPER === ZERO_ADDRESS) {
       throw new Error('Set PRICE_KEEPER at the top of this script (address of the oracle key).')
@@ -135,7 +138,7 @@ const waitTx = async (tx: any) => {
 
     // The deployer is the initial owner so it can configure. Ownership is offered to OWNER at the end.
     const signerAddress = await provider.getSigner().getAddress()
-    const ctorArgs = [signerAddress, RESOLVER, TEAM_WALLET, HOST_WALLET]
+    const ctorArgs = [signerAddress, RESOLVER, MARKETING_WALLET]
     const game = await deploy('CoreClashGameV2', ctorArgs)
     console.log(`CoreClashGameV2: ${game.address}`)
 
@@ -164,10 +167,8 @@ const waitTx = async (tx: any) => {
       await waitTx(game.setCollection(address, true))
       console.log(`Collection allowed: ${label} ${address}`)
     }
-    const treasury = LEAGUE_TREASURY === '' ? signerAddress : LEAGUE_TREASURY
     await waitTx(game.configureLeagueToken(core, true, ethers.utils.parseEther(CORE_LEAGUE_MANUAL_FEE)))
     await waitTx(game.configureLeagueToken(club, true, ethers.utils.parseEther(CLUB_LEAGUE_MANUAL_FEE)))
-    await waitTx(game.setLeagueTreasury(treasury))
     await waitTx(game.setPriceKeeper(PRICE_KEEPER))
     await waitTx(game.setPriceMaxAge(PRICE_MAX_AGE_HOURS * 3600))
     await waitTx(
@@ -177,10 +178,10 @@ const waitTx = async (tx: any) => {
     const coreFee = ethers.utils.formatEther(await game.entryFeeFor(core))
     const clubFee = ethers.utils.formatEther(await game.entryFeeFor(club))
     console.log(`League: ${LEAGUE_ENTRY_USD} per player per battle = ${coreFee} CORE / ${clubFee} CLUB right now`)
-    console.log(`League: price keeper ${PRICE_KEEPER} (max age ${PRICE_MAX_AGE_HOURS}h), treasury ${treasury}`)
+    console.log(`League: price keeper ${PRICE_KEEPER} (max age ${PRICE_MAX_AGE_HOURS}h), marketing ${MARKETING_WALLET}`)
     await waitTx(game.setFeeBps(FEE_BPS))
     await waitTx(game.setRevealWindow(REVEAL_WINDOW_SECONDS))
-    console.log(`Configured: fee ${FEE_BPS} bps, reveal window ${REVEAL_WINDOW_SECONDS}s, min stake ${CORE_MIN_STAKE} CORE / ${CLUB_MIN_STAKE} CLUB`)
+    console.log(`Configured: staked fee ${FEE_BPS} bps (half marketing, half burn), league burn 5% + marketing 5%, reveal window ${REVEAL_WINDOW_SECONDS}s, min stake ${CORE_MIN_STAKE} CORE / ${CLUB_MIN_STAKE} CLUB`)
 
     // Read back so a silent misconfiguration shows up here, not in the first real game.
     const cfg = await game.tokenConfig(core)
@@ -190,6 +191,8 @@ const waitTx = async (tx: any) => {
     if (!(await game.leagueToken(core)).open || !(await game.leagueToken(club)).open) throw new Error('League tokens did not apply')
     if ((await game.priceKeeper()).toLowerCase() !== PRICE_KEEPER.toLowerCase()) throw new Error('Price keeper mismatch')
     if ((await game.resolver()).toLowerCase() !== RESOLVER.toLowerCase()) throw new Error('Resolver mismatch')
+    if ((await game.marketingWallet()).toLowerCase() !== MARKETING_WALLET.toLowerCase()) throw new Error('Marketing wallet mismatch')
+    if ((await game.feeBps()) !== FEE_BPS) throw new Error('Fee did not apply')
     for (const address of Object.values(collections)) {
       if (!(await game.allowedCollection(address))) throw new Error(`Collection ${address} not allowed`)
     }
@@ -206,7 +209,7 @@ const waitTx = async (tx: any) => {
 
     console.log(`Verification constructor args: ${JSON.stringify(ctorArgs)}`)
     console.log(
-      `ABI-encoded: ${ethers.utils.defaultAbiCoder.encode(['address', 'address', 'address', 'address'], ctorArgs)}`,
+      `ABI-encoded: ${ethers.utils.defaultAbiCoder.encode(['address', 'address', 'address'], ctorArgs)}`,
     )
     console.log('Done. Verify the contract on the block explorer, then give the address to the backend config.')
   } catch (e: any) {

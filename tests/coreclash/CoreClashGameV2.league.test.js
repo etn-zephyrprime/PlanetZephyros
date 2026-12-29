@@ -11,7 +11,6 @@ async function leagueFixture() {
   const f = await deployFixture();
   await f.game.configureLeagueToken(f.core, true, ENTRY);
   await f.game.configureLeagueToken(f.other, true, CLUB_ENTRY);
-  await f.game.setLeagueTreasury(f.treasury.address);
   f.club = f.other;
   // Start each test at the beginning of a fresh league week so nothing straddles a boundary.
   const next = (await f.game.currentWeek()) + 1n;
@@ -58,9 +57,9 @@ describe("CoreClashGameV2 — weekly league", function () {
     expect((await game.getGame(id)).status).to.equal(Status.Settled);
   });
 
-  it("top 3 by wins take 60/20/10, treasury 10%; claims pay out and release escrow", async function () {
+  it("top 3 by wins take 60/20/10, 5% burned, marketing 5%; claims pay out and release escrow", async function () {
     const f = await leagueFixture();
-    const { game, core, alice, bob, carol, dave, treasury, aliceTeam, bobTeam, carolTeam, daveTeam } = f;
+    const { game, core, alice, bob, carol, dave, marketing, aliceTeam, bobTeam, carolTeam, daveTeam } = f;
     // alice 3 wins, bob 2, carol 1, dave 0  (10 battles -> pot 20)
     await battle(f, alice, aliceTeam, bob, bobTeam, alice);
     await battle(f, alice, aliceTeam, carol, carolTeam, alice);
@@ -76,13 +75,16 @@ describe("CoreClashGameV2 — weekly league", function () {
 
     await expect(game.finalizeWeek(week, 100)).to.be.revertedWithCustomError(game, "WeekNotOver");
     await endWeek(f);
-    await expect(game.finalizeWeek(week, 100)).to.emit(game, "WeekFinalized");
+    const supply0 = await core.totalSupply();
+    await expect(game.finalizeWeek(week, 100)).to.emit(game, "WeekFinalized")
+      .and.to.emit(game, "WeekPotPaid").withArgs(week, core.target, E(20), [E(12), E(4), E(2)], E(1), E(1), 0);
+    expect(supply0 - (await core.totalSupply())).to.equal(E(1)); // 5% of 20 burned
     const [info] = await game.getWeek(week);
     expect(info.top).to.deep.equal([alice.address, bob.address, carol.address]);
     expect(await game.claimable(alice, core)).to.equal(E(12));
     expect(await game.claimable(bob, core)).to.equal(E(4));
     expect(await game.claimable(carol, core)).to.equal(E(2));
-    expect(await game.claimable(treasury, core)).to.equal(E(2));
+    expect(await game.claimable(marketing, core)).to.equal(E(1));
     await expect(game.finalizeWeek(week, 100)).to.be.revertedWithCustomError(game, "AlreadyFinalized");
 
     // Anyone can trigger a claim; the tokens go to the winner.
@@ -92,8 +94,8 @@ describe("CoreClashGameV2 — weekly league", function () {
     await expect(game.claimPrize(alice.address, core)).to.be.revertedWithCustomError(game, "NothingToClaim");
     await game.claimPrize(bob.address, core);
     await game.claimPrize(carol.address, core);
-    await game.claimPrize(treasury.address, core);
-    expect(await core.balanceOf(treasury)).to.equal(E(2));
+    await game.claimPrize(marketing.address, core);
+    expect(await core.balanceOf(marketing)).to.equal(E(1));
     expect(await game.escrowed(core)).to.equal(0);
     expect(await core.balanceOf(game)).to.equal(0);
   });
@@ -173,14 +175,14 @@ describe("CoreClashGameV2 — weekly league", function () {
 
   it("unfilled places roll into the week being played", async function () {
     const f = await leagueFixture();
-    const { game, core, alice, bob, treasury, aliceTeam, bobTeam } = f;
+    const { game, core, alice, bob, marketing, aliceTeam, bobTeam } = f;
     await battle(f, alice, aliceTeam, bob, bobTeam, alice); // only one player with wins; pot 2
     const week = await game.currentWeek();
     await endWeek(f);
     await endWeek(f); // finalize late: two weeks on
     await game.finalizeWeek(week, 100);
     expect(await game.claimable(alice, core)).to.equal(E("1.2"));
-    expect(await game.claimable(treasury, core)).to.equal(E("0.2"));
+    expect(await game.claimable(marketing, core)).to.equal(E("0.1"));
     expect(await game.weekPot(await game.currentWeek(), core)).to.equal(E("0.6"));
   });
 
@@ -261,9 +263,12 @@ describe("CoreClashGameV2 — weekly league", function () {
       .to.be.revertedWithCustomError(game, "LeagueClosed");
   });
 
-  it("treasury defaults to the deployer", async function () {
-    const { game, owner } = await deployFixture();
-    expect(await game.leagueTreasury()).to.equal(owner.address);
+  it("the marketing wallet is set at deploy and changeable by the owner only", async function () {
+    const { game, marketing, alice } = await deployFixture();
+    expect(await game.marketingWallet()).to.equal(marketing.address);
+    await expect(game.connect(alice).setMarketingWallet(alice.address)).to.be.reverted;
+    await expect(game.setMarketingWallet(alice.address)).to.emit(game, "MarketingWalletUpdated").withArgs(alice.address);
+    expect(await game.marketingWallet()).to.equal(alice.address);
   });
 
   it("rescueExcess can't touch pots or unclaimed prizes", async function () {
@@ -279,15 +284,15 @@ describe("CoreClashGameV2 — weekly league", function () {
 
   it("staked and league games coexist; league games take no platform fee", async function () {
     const f = await leagueFixture();
-    const { game, core, team, alice, bob, resolver, aliceTeam, bobTeam } = f;
+    const { game, core, marketing, alice, bob, resolver, aliceTeam, bobTeam } = f;
     await battle(f, alice, aliceTeam, bob, bobTeam, alice);
-    expect(await core.balanceOf(team)).to.equal(0);
+    expect(await core.balanceOf(marketing)).to.equal(0);
     await game.connect(alice).createGame(core, E(100), await commitFor(game, alice, 9n, aliceTeam));
     const id = (await game.gamesLength()) - 1n;
     await game.connect(bob).joinGame(id, bobTeam.contracts, bobTeam.ids);
     await game.revealTeam1(id, 9n, aliceTeam.contracts, aliceTeam.ids);
     await game.settle(id, bob.address, await signResult(game, resolver, id, bob.address));
-    expect(await core.balanceOf(team)).to.equal(E(4));
+    expect(await core.balanceOf(marketing)).to.equal(E(4)); // half of the 4% staked fee
     expect(await game.escrowed(core)).to.equal(E(2)); // only the league pot remains
   });
 
@@ -309,7 +314,7 @@ describe("CoreClashGameV2 — weekly league", function () {
 
     it("each token has its own pot; one leaderboard; each place is paid its share of every pot", async function () {
       const f = await leagueFixture();
-      const { game, core, club, alice, bob, carol, dave, treasury, aliceTeam, bobTeam, carolTeam, daveTeam } = f;
+      const { game, core, club, alice, bob, carol, dave, marketing, aliceTeam, bobTeam, carolTeam, daveTeam } = f;
       // wins count the same whichever token the battle was in
       await battle(f, alice, aliceTeam, bob, bobTeam, alice, core);
       await battle(f, alice, aliceTeam, carol, carolTeam, alice, club);
@@ -329,7 +334,8 @@ describe("CoreClashGameV2 — weekly league", function () {
       expect(await game.claimable(alice, club)).to.equal(E(36));
       expect(await game.claimable(bob, club)).to.equal(E(12));
       expect(await game.claimable(carol, club)).to.equal(E(6));
-      expect(await game.claimable(treasury, club)).to.equal(E(6));
+      expect(await game.claimable(marketing, club)).to.equal(E(3));
+      expect(await club.balanceOf("0x000000000000000000000000000000000000dEaD")).to.equal(E(3)); // CLUB burns to DEAD
       const k0 = await club.balanceOf(alice);
       await game.claimPrize(alice.address, club);
       expect(await club.balanceOf(alice) - k0).to.equal(E(36));
@@ -466,7 +472,7 @@ describe("CoreClashGameV2 — weekly league", function () {
 
     it("mixed tokens in league: each player pays $0.10 in their own token, into that token's pot", async function () {
       const f = await oracleFixture();
-      const { game, core, club, alice, bob, resolver, treasury, aliceTeam, bobTeam } = f;
+      const { game, core, club, alice, bob, resolver, marketing, aliceTeam, bobTeam } = f;
       const c0 = await core.balanceOf(bob), k0 = await club.balanceOf(bob);
       await game.connect(alice).createLeagueGame(core, await commitFor(game, alice, 1n, aliceTeam));
       await expect(game.connect(bob).joinLeagueGame(0, club, bobTeam.contracts, bobTeam.ids))
@@ -483,7 +489,7 @@ describe("CoreClashGameV2 — weekly league", function () {
       await game.finalizeWeek(week, 100);
       expect(await game.claimable(bob, core)).to.equal(E("1.2"));
       expect(await game.claimable(bob, club)).to.equal(E("0.12"));
-      expect(await game.claimable(treasury, club)).to.equal(E("0.02")); // 10%
+      expect(await game.claimable(marketing, club)).to.equal(E("0.01")); // 5%
       const now = await game.currentWeek();
       expect(await game.weekPot(now, club)).to.equal(E("0.06")); // unfilled 2nd + 3rd roll over
       expect(await game.weekPot(now, core)).to.equal(E("0.6"));

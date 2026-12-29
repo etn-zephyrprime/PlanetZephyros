@@ -7,7 +7,7 @@ describe("CoreClashGameV2", function () {
   describe("happy path", function () {
     it("create -> join -> backend reveals -> anyone settles with signed result; fee split + burn", async function () {
       const f = await deployFixture();
-      const { game, core, alice, bob, carol, backend, resolver, team, host, aliceTeam } = f;
+      const { game, core, alice, bob, carol, backend, resolver, marketing, aliceTeam } = f;
       const id = await createAndJoin(f);
 
       expect((await game.getGame(id)).status).to.equal(Status.Joined);
@@ -23,13 +23,12 @@ describe("CoreClashGameV2", function () {
 
       // carol (an outsider) can submit it — the signature is the authority.
       await expect(game.connect(carol).settle(id, bob.address, sig))
-        .to.emit(game, "GameSettled").withArgs(id, bob.address, Outcome.Win, E(200), E(10));
+        .to.emit(game, "GameSettled").withArgs(id, bob.address, Outcome.Win, E(200), E(8));
 
-      // pot 200, fee 5% = 10 -> team 4, host 4, burn 2; winner 190
-      expect(await core.balanceOf(bob) - bobBefore).to.equal(E(190));
-      expect(await core.balanceOf(team)).to.equal(E(4));
-      expect(await core.balanceOf(host)).to.equal(E(4));
-      expect(supplyBefore - (await core.totalSupply())).to.equal(E(2));
+      // pot 200, fee 4% = 8 -> marketing 4, burn 4; winner 192
+      expect(await core.balanceOf(bob) - bobBefore).to.equal(E(192));
+      expect(await core.balanceOf(marketing)).to.equal(E(4));
+      expect(supplyBefore - (await core.totalSupply())).to.equal(E(4));
       expect(await core.balanceOf(game)).to.equal(0);
       expect(await game.escrowed(core)).to.equal(0);
       expect((await game.getGame(id)).status).to.equal(Status.Settled);
@@ -42,9 +41,9 @@ describe("CoreClashGameV2", function () {
       await game.revealTeam1(id, SALT, aliceTeam.contracts, aliceTeam.ids);
       const a0 = await core.balanceOf(alice), b0 = await core.balanceOf(bob);
       await expect(game.settle(id, ZERO, await signResult(game, resolver, id, ZERO)))
-        .to.emit(game, "GameSettled").withArgs(id, ZERO, Outcome.Tie, E(200), E(10));
-      expect(await core.balanceOf(alice) - a0).to.equal(E(95));
-      expect(await core.balanceOf(bob) - b0).to.equal(E(95));
+        .to.emit(game, "GameSettled").withArgs(id, ZERO, Outcome.Tie, E(200), E(8));
+      expect(await core.balanceOf(alice) - a0).to.equal(E(96));
+      expect(await core.balanceOf(bob) - b0).to.equal(E(96));
     });
 
     it("burns to DEAD for tokens that reject transfer(address(0))", async function () {
@@ -53,7 +52,20 @@ describe("CoreClashGameV2", function () {
       const id = await createAndJoin(f, { token: other });
       await game.revealTeam1(id, SALT, aliceTeam.contracts, aliceTeam.ids);
       await game.settle(id, bob.address, await signResult(game, resolver, id, bob.address));
-      expect(await other.balanceOf(DEAD)).to.equal(E(2));
+      expect(await other.balanceOf(DEAD)).to.equal(E(4));
+    });
+
+    it("a token wrongly configured as burnViaZero falls back to DEAD instead of blocking settlement", async function () {
+      const f = await deployFixture();
+      const { game, other, bob, resolver, marketing, aliceTeam } = f;
+      await game.configureToken(other, true, true, E(1), E(10)); // OZ ERC20 rejects transfer(address(0))
+      const id = await createAndJoin(f, { token: other });
+      await game.revealTeam1(id, SALT, aliceTeam.contracts, aliceTeam.ids);
+      const b0 = await other.balanceOf(bob);
+      await game.settle(id, bob.address, await signResult(game, resolver, id, bob.address));
+      expect(await other.balanceOf(bob) - b0).to.equal(E(192));
+      expect(await other.balanceOf(DEAD)).to.equal(E(4));
+      expect(await other.balanceOf(marketing)).to.equal(E(4));
     });
 
     it("no fee below the token's feeMinPot", async function () {
@@ -243,8 +255,8 @@ describe("CoreClashGameV2", function () {
       await expect(game.revealTeam1(id, SALT, aliceTeam.contracts, aliceTeam.ids)).to.be.revertedWithCustomError(game, "RevealClosed");
       const b0 = await core.balanceOf(bob);
       await expect(game.connect(carol).claimTimeout(id))
-        .to.emit(game, "GameSettled").withArgs(id, bob.address, Outcome.Forfeit, E(200), E(10));
-      expect(await core.balanceOf(bob) - b0).to.equal(E(190));
+        .to.emit(game, "GameSettled").withArgs(id, bob.address, Outcome.Forfeit, E(200), E(8));
+      expect(await core.balanceOf(bob) - b0).to.equal(E(192));
     });
 
     it("revealed but the resolver never signs: both refunded after deadline + grace, no fee", async function () {
@@ -290,11 +302,11 @@ describe("CoreClashGameV2", function () {
       const id = await createAndJoin(f);
       await game.setFeeBps(1000);
       await game.setRevealWindow(3600);
-      expect((await game.getGame(id)).feeBps).to.equal(500);
+      expect((await game.getGame(id)).feeBps).to.equal(400);
       await game.revealTeam1(id, SALT, aliceTeam.contracts, aliceTeam.ids);
       const b0 = await core.balanceOf(bob);
       await game.settle(id, bob.address, await signResult(game, resolver, id, bob.address));
-      expect(await core.balanceOf(bob) - b0).to.equal(E(190));
+      expect(await core.balanceOf(bob) - b0).to.equal(E(192));
     });
 
     it("bounds: fee <= 10%, reveal window 1h..7d, no zero addresses", async function () {
@@ -304,7 +316,7 @@ describe("CoreClashGameV2", function () {
       await expect(game.setRevealWindow(3599)).to.be.revertedWithCustomError(game, "BadRevealWindow");
       await expect(game.setRevealWindow(7 * 86400 + 1)).to.be.revertedWithCustomError(game, "BadRevealWindow");
       await expect(game.setResolver(ZERO)).to.be.revertedWithCustomError(game, "ZeroAddress");
-      await expect(game.setWallets(ZERO, ZERO)).to.be.revertedWithCustomError(game, "ZeroAddress");
+      await expect(game.setMarketingWallet(ZERO)).to.be.revertedWithCustomError(game, "ZeroAddress");
     });
 
     it("rotating the resolver invalidates the old key's signatures", async function () {

@@ -9,10 +9,10 @@ const Status = { None: 0, Open: 1, Joined: 2, Settled: 3, Cancelled: 4 };
 const abi = ethers.AbiCoder.defaultAbiCoder();
 
 async function deployFixture() {
-  const [owner, resolver, team, host, alice, bob, carol, backend, dave, treasury] = await ethers.getSigners();
+  const [owner, resolver, marketing, spare, alice, bob, carol, backend, dave] = await ethers.getSigners();
 
   const Game = await ethers.getContractFactory("CoreClashGameV2");
-  const game = await Game.deploy(owner.address, resolver.address, team.address, host.address);
+  const game = await Game.deploy(owner.address, resolver.address, marketing.address);
 
   const core = await (await ethers.getContractFactory("CCMockZeroBurnToken")).deploy();
   const other = await (await ethers.getContractFactory("MockERC20")).deploy("Other", "OTH");
@@ -27,7 +27,7 @@ async function deployFixture() {
   await game.configureToken(feeTok, true, false, E(1), E(10));
   await game.setCollection(kin, true);
   await game.setCollection(scions, true);
-  await game.setFeeBps(500);
+  await game.setFeeBps(400); // the deploy script's value: 4%, half marketing, half burn
 
   for (const p of [alice, bob, carol, dave]) {
     for (const t of [core, other, feeTok]) {
@@ -48,7 +48,7 @@ async function deployFixture() {
   const carolTeam = { contracts: [kin.target, kin.target, kin.target], ids: [21n, 22n, 23n] };
   const daveTeam = { contracts: [kin.target, kin.target, kin.target], ids: [31n, 32n, 33n] };
 
-  return { game, owner, resolver, team, host, alice, bob, carol, backend, dave, treasury, daveTeam, core, other, feeTok, kin, scions, stray, aliceTeam, bobTeam, carolTeam };
+  return { game, owner, resolver, marketing, spare, alice, bob, carol, backend, dave, daveTeam, core, other, feeTok, kin, scions, stray, aliceTeam, bobTeam, carolTeam };
 }
 
 async function commitFor(game, player, salt, t) {

@@ -17,10 +17,11 @@ import "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
  *
  * MODES
  *   Staked — both players stake the same amount; the winner takes the pot minus the platform
- *            fee (split 2/5 team, 2/5 host, 1/5 burn).
+ *            fee (4% at deploy; half to the marketing wallet, half burned).
  *   League — both players pay a small fixed entry fee into the weekly pot. Battles pay nobody
  *            directly; wins are counted on-chain and after each week (Monday 00:00 UTC) the
- *            top 3 take 60% / 20% / 10% of the pot, the rest goes to the league treasury.
+ *            top 3 take 60% / 20% / 10% of the pot, 5% is burned and the rest (5%) goes to the
+ *            marketing wallet.
  *            Several league tokens (e.g. CORE and CLUB) can run side by side: each has its own
  *            weekly pot, but there is ONE leaderboard, and each place is paid its share of
  *            EVERY token's pot. To keep that fair, entry fees are VALUE-MATCHED: the owner sets
@@ -94,11 +95,13 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
     uint16 public constant PRIZE_1ST_BPS = 6000;
     uint16 public constant PRIZE_2ND_BPS = 2000;
     uint16 public constant PRIZE_3RD_BPS = 1000;
+    /// Burned from every league pot at finalization. The marketing wallet gets what's left
+    /// after prizes and burn (5%, plus rounding dust).
+    uint16 public constant LEAGUE_BURN_BPS = 500;
     uint8 public constant MAX_LEAGUE_TOKENS = 4; // bounds the per-token loop in week finalization
     uint16 public constant MAX_PRICE_MOVE_BPS = 5000; // keeper updates: at most +/-50% per update
     uint32 public constant MIN_PRICE_MAX_AGE = 1 hours;
     uint32 public constant MAX_PRICE_MAX_AGE = 7 days;
-    // Treasury gets the remaining 10% (plus rounding dust).
 
     bytes32 private constant DOMAIN_TYPEHASH =
         keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
@@ -194,15 +197,14 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
     mapping(address => uint256) public escrowed;
 
     address public resolver;
-    address public teamWallet;
-    address public hostWallet;
+    /// Receives half of each staked fee and the league's marketing share.
+    address public marketingWallet;
     uint16 public feeBps;
     uint32 public revealWindow = 48 hours;
 
     mapping(address => LeagueToken) public leagueToken;
     /// Every token ever enabled for the league (append-only, so no pot is ever forgotten).
     address[] internal _leagueTokens;
-    address public leagueTreasury;
     /// League entry price per player per battle in USD, 1e18-scaled (0.1e18 = $0.10).
     /// 0 = value matching off; each token's manualEntryFee applies.
     uint128 public leagueEntryUsd;
@@ -215,7 +217,7 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
     mapping(uint256 => address[]) internal _weekPlayers;
     mapping(uint256 => mapping(address => PlayerWeek)) public playerWeek;
     mapping(uint256 => mapping(address => mapping(address => uint8))) public countedWinsVs;
-    /// account => token => league prize (or treasury share) waiting to be claimed.
+    /// account => token => league prize (or marketing share) waiting to be claimed.
     mapping(address => mapping(address => uint256)) public claimable;
 
     // ---------------------------------------------------------------- events
@@ -228,11 +230,11 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
 
     event LeagueResult(uint256 indexed week, uint256 indexed gameId, address indexed winner, bool winCounted);
     event WeekFinalized(uint256 indexed week, address[3] top);
-    event WeekPotPaid(uint256 indexed week, address indexed token, uint256 pot, uint256[3] prizes, uint256 treasuryShare, uint256 rolledOver);
+    event WeekPotPaid(uint256 indexed week, address indexed token, uint256 pot, uint256[3] prizes, uint256 burned, uint256 marketingShare, uint256 rolledOver);
     event PrizeClaimed(address indexed account, address indexed token, uint256 amount);
 
     event ResolverUpdated(address indexed previous, address indexed resolver);
-    event WalletsUpdated(address teamWallet, address hostWallet);
+    event MarketingWalletUpdated(address marketingWallet);
     event FeeUpdated(uint16 feeBps);
     event RevealWindowUpdated(uint32 revealWindow);
     event TokenConfigured(address indexed token, bool allowed, bool burnViaZero, uint128 minStake, uint128 feeMinPot);
@@ -242,7 +244,6 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
     event PriceKeeperUpdated(address keeper);
     event PriceMaxAgeUpdated(uint32 maxAge);
     event PriceUpdated(address indexed token, uint128 usdPrice, address by);
-    event LeagueTreasuryUpdated(address treasury);
     event ExcessRescued(address indexed token, address indexed to, uint256 amount);
 
     // ---------------------------------------------------------------- errors
@@ -284,15 +285,12 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
 
     // ---------------------------------------------------------------- constructor
 
-    /// The league treasury starts as the deployer (msg.sender); changeable via setLeagueTreasury.
-    constructor(address owner_, address resolver_, address teamWallet_, address hostWallet_) Ownable(owner_) {
-        if (resolver_ == address(0) || teamWallet_ == address(0) || hostWallet_ == address(0)) revert ZeroAddress();
+    constructor(address owner_, address resolver_, address marketingWallet_) Ownable(owner_) {
+        if (resolver_ == address(0) || marketingWallet_ == address(0)) revert ZeroAddress();
         resolver = resolver_;
-        teamWallet = teamWallet_;
-        hostWallet = hostWallet_;
-        leagueTreasury = msg.sender;
+        marketingWallet = marketingWallet_;
         emit ResolverUpdated(address(0), resolver_);
-        emit WalletsUpdated(teamWallet_, hostWallet_);
+        emit MarketingWalletUpdated(marketingWallet_);
         emit RevealWindowUpdated(revealWindow);
     }
 
@@ -529,7 +527,7 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
         if (end == players.length) _distributeWeek(week, w);
     }
 
-    /// Pays out a prize (or the treasury share). Anyone may trigger it for an account — the
+    /// Pays out a prize (or the marketing share). Anyone may trigger it for an account — the
     /// tokens always go to that account — so the backend can auto-claim for winners.
     function claimPrize(address account, address token) external nonReentrant {
         uint256 amount = claimable[account][token];
@@ -548,11 +546,12 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
         resolver = resolver_;
     }
 
-    function setWallets(address teamWallet_, address hostWallet_) external onlyOwner {
-        if (teamWallet_ == address(0) || hostWallet_ == address(0)) revert ZeroAddress();
-        teamWallet = teamWallet_;
-        hostWallet = hostWallet_;
-        emit WalletsUpdated(teamWallet_, hostWallet_);
+    /// Takes effect for fees and league shares paid after the call. An already-credited (unclaimed)
+    /// league marketing share stays claimable by the wallet it was credited to.
+    function setMarketingWallet(address marketingWallet_) external onlyOwner {
+        if (marketingWallet_ == address(0)) revert ZeroAddress();
+        marketingWallet = marketingWallet_;
+        emit MarketingWalletUpdated(marketingWallet_);
     }
 
     /// Applies to games created after the call only.
@@ -644,12 +643,6 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
             lt.priceUpdatedAt = uint64(block.timestamp);
             emit PriceUpdated(tokens[i], usdPrices[i], msg.sender);
         }
-    }
-
-    function setLeagueTreasury(address treasury) external onlyOwner {
-        if (treasury == address(0)) revert ZeroAddress();
-        leagueTreasury = treasury;
-        emit LeagueTreasuryUpdated(treasury);
     }
 
     /// Pauses new games (create/join) only. Reveals, settlement, timeouts, cancels, week
@@ -771,12 +764,10 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
         if (g.feeBps > 0 && pot >= cfg.feeMinPot) {
             fee = (pot * g.feeBps) / 10_000;
             if (fee > 0) {
-                uint256 teamShare = (fee * 2) / 5;
-                uint256 hostShare = (fee * 2) / 5;
-                uint256 burnShare = fee - teamShare - hostShare;
-                if (teamShare > 0) token.safeTransfer(teamWallet, teamShare);
-                if (hostShare > 0) token.safeTransfer(hostWallet, hostShare);
-                if (burnShare > 0) token.safeTransfer(cfg.burnViaZero ? address(0) : DEAD, burnShare);
+                uint256 marketingShare = fee / 2;
+                uint256 burnShare = fee - marketingShare;
+                if (marketingShare > 0) token.safeTransfer(marketingWallet, marketingShare);
+                _burn(g.stakeToken, cfg.burnViaZero, burnShare);
             }
         }
 
@@ -875,10 +866,30 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
                 rolled += share;
             }
         }
-        uint256 treasuryShare = pot - paid;
-        if (treasuryShare > 0) claimable[leagueTreasury][token] += treasuryShare;
+        uint256 burned = (pot * LEAGUE_BURN_BPS) / 10_000;
+        uint256 marketingShare = pot - paid - burned;
+        if (marketingShare > 0) claimable[marketingWallet][token] += marketingShare;
         // Unfilled places roll into the week being played now (never an already-finalized one).
         if (rolled > 0) weekPot[nowWeek][token] += rolled;
-        emit WeekPotPaid(week, token, pot, prizes, treasuryShare, rolled);
+        if (burned > 0) {
+            escrowed[token] -= burned;
+            _burn(token, tokenConfig[token].burnViaZero, burned);
+        }
+        emit WeekPotPaid(week, token, pot, prizes, burned, marketingShare, rolled);
+    }
+
+    // ---------------------------------------------------------------- internal: burn
+
+    /// Burns `amount` of `token`: transfer(address(0)) for tokens that treat it as a burn (CORE),
+    /// otherwise to the DEAD address (CLUB). If a token configured as burnViaZero ever refuses the
+    /// zero-address transfer, it falls back to DEAD instead of reverting, so a misconfigured token
+    /// can never block a settlement or a week's finalization.
+    function _burn(address token, bool viaZero, uint256 amount) internal {
+        if (amount == 0) return;
+        if (viaZero) {
+            (bool ok, bytes memory ret) = token.call(abi.encodeCall(IERC20.transfer, (address(0), amount)));
+            if (ok && (ret.length == 0 || (ret.length >= 32 && abi.decode(ret, (bool))))) return;
+        }
+        IERC20(token).safeTransfer(DEAD, amount);
     }
 }
