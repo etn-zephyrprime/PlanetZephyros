@@ -197,6 +197,42 @@ describe("CoreClashGameV2", function () {
     });
   });
 
+  describe("collection whitelist", function () {
+    it("owner whitelists collections; removal blocks new teams at once", async function () {
+      const f = await deployFixture();
+      const { game, core, alice, bob, carol, kin, aliceTeam, bobTeam } = f;
+      await expect(game.connect(carol).setCollection(kin, false)).to.be.revertedWithCustomError(game, "OwnableUnauthorizedAccount");
+      await game.connect(alice).createGame(core, E(100), await commitFor(game, alice, SALT, aliceTeam));
+      await game.setCollection(kin, false);
+      await expect(game.connect(bob).joinGame(0, bobTeam.contracts, bobTeam.ids)).to.be.revertedWithCustomError(game, "CollectionNotAllowed");
+      await game.setCollection(kin, true);
+      await game.connect(bob).joinGame(0, bobTeam.contracts, bobTeam.ids);
+    });
+
+    it("player 1's team committed while whitelisted can still be revealed after a mid-game removal", async function () {
+      const f = await deployFixture();
+      const { game, kin, aliceTeam } = f;
+      const id = await createAndJoin(f);
+      await game.setCollection(kin, false);
+      await game.revealTeam1(id, SALT, aliceTeam.contracts, aliceTeam.ids);
+    });
+
+    it("no grandfathering for a collection that wasn't whitelisted when player 1 committed", async function () {
+      const f = await deployFixture();
+      const { game, core, alice, bob, scions, aliceTeam, bobTeam } = f;
+      const late = await (await ethers.getContractFactory("CCMockNFT")).deploy();
+      for (const id of [1, 2, 3]) await late.mint(alice.address, id);
+      const lateTeam = { contracts: [late.target, late.target, late.target], ids: [1n, 2n, 3n] };
+      await game.connect(alice).createGame(core, E(100), await commitFor(game, alice, SALT, lateTeam));
+      await time.increase(10);
+      await game.setCollection(late, true);
+      await game.connect(bob).joinGame(0, bobTeam.contracts, bobTeam.ids);
+      await time.increase(10);
+      await game.setCollection(late, false);
+      await expect(game.revealTeam1(0, SALT, lateTeam.contracts, lateTeam.ids)).to.be.revertedWithCustomError(game, "CollectionNotAllowed");
+    });
+  });
+
   describe("timeouts — nothing gets stuck", function () {
     it("player 1 never revealed: player 2 wins by forfeit after the deadline", async function () {
       const f = await deployFixture();

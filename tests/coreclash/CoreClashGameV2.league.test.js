@@ -9,8 +9,8 @@ let saltCounter = 1000n;
 
 async function leagueFixture() {
   const f = await deployFixture();
-  await f.game.configureLeagueToken(f.core, ENTRY);
-  await f.game.configureLeagueToken(f.other, CLUB_ENTRY);
+  await f.game.configureLeagueToken(f.core, true, ENTRY);
+  await f.game.configureLeagueToken(f.other, true, CLUB_ENTRY);
   await f.game.setLeagueTreasury(f.treasury.address);
   f.club = f.other;
   // Start each test at the beginning of a fresh league week so nothing straddles a boundary.
@@ -250,11 +250,11 @@ describe("CoreClashGameV2 — weekly league", function () {
     const f = await leagueFixture();
     const { game, core, alice, bob, aliceTeam, bobTeam } = f;
     await game.connect(alice).createLeagueGame(f.core, await commitFor(game, alice, 1n, aliceTeam));
-    await game.configureLeagueToken(core, E(5));
+    await game.configureLeagueToken(core, true, E(5));
     const b0 = await core.balanceOf(bob);
     await game.connect(bob).joinGame(0, bobTeam.contracts, bobTeam.ids);
     expect(b0 - (await core.balanceOf(bob))).to.equal(ENTRY);
-    await game.configureLeagueToken(core, 0);
+    await game.configureLeagueToken(core, false, ENTRY);
     await expect(game.connect(alice).createLeagueGame(f.core, await commitFor(game, alice, 2n, aliceTeam)))
       .to.be.revertedWithCustomError(game, "LeagueClosed");
     await expect(game.connect(alice).createLeagueGame(f.stray, await commitFor(game, alice, 3n, aliceTeam)))
@@ -361,7 +361,7 @@ describe("CoreClashGameV2 — weekly league", function () {
       const f = await leagueFixture();
       const { game, club, alice, bob, aliceTeam, bobTeam } = f;
       await battle(f, alice, aliceTeam, bob, bobTeam, alice, club);
-      await game.configureLeagueToken(club, 0);
+      await game.configureLeagueToken(club, false, CLUB_ENTRY);
       const week = await game.currentWeek();
       await endWeek(f);
       await game.finalizeWeek(week, 100);
@@ -370,11 +370,107 @@ describe("CoreClashGameV2 — weekly league", function () {
 
     it("at most 4 league tokens", async function () {
       const f = await leagueFixture();
-      const { game, feeTok, stray, kin } = f;
-      await game.configureLeagueToken(feeTok, 1);
-      await game.configureLeagueToken(stray, 1);
-      await expect(game.configureLeagueToken(kin, 1)).to.be.revertedWithCustomError(game, "TooManyLeagueTokens");
-      await game.configureLeagueToken(stray, 2); // re-configuring an existing one is fine
+      const { game, feeTok } = f;
+      const T = await ethers.getContractFactory("CCMockToken");
+      const t4 = await T.deploy("T4", "T4");
+      const t5 = await T.deploy("T5", "T5");
+      await game.configureLeagueToken(feeTok, true, 1);
+      await game.configureLeagueToken(t4, true, 1);
+      await expect(game.configureLeagueToken(t5, true, 1)).to.be.revertedWithCustomError(game, "TooManyLeagueTokens");
+      await game.configureLeagueToken(t4, true, 2); // re-configuring an existing one is fine
+    });
+  });
+
+  describe("USD value-matched entry fees (price oracle)", function () {
+    const USD = (n) => ethers.parseEther(String(n)); // 1e18-scaled USD
+
+    async function oracleFixture() {
+      const f = await leagueFixture();
+      const keeper = (await ethers.getSigners())[10];
+      await f.game.setPriceKeeper(keeper.address);
+      await f.game.setLeagueEntryUsd(USD("0.10"));
+      // CORE $0.05, CLUB $0.50 -> entry 2 CORE vs 0.2 CLUB (both $0.10)
+      await f.game.updatePrices([f.core, f.club], [USD("0.05"), USD("0.50")]);
+      return { ...f, keeper, USD };
+    }
+
+    it("a battle costs the same USD value in either token", async function () {
+      const f = await oracleFixture();
+      const { game, core, club, alice, bob, aliceTeam, bobTeam } = f;
+      expect(await game.entryFeeFor(core)).to.equal(E(2));
+      expect(await game.entryFeeFor(club)).to.equal(E("0.2"));
+      const k0 = await club.balanceOf(bob);
+      await battle(f, alice, aliceTeam, bob, bobTeam, alice, club);
+      expect(k0 - (await club.balanceOf(bob))).to.equal(E("0.2"));
+      expect(await game.weekPot(await game.currentWeek(), club)).to.equal(E("0.4"));
+    });
+
+    it("the fee is fixed at creation: player 2 pays what player 1 paid even if the price moves", async function () {
+      const f = await oracleFixture();
+      const { game, core, alice, bob, keeper, aliceTeam, bobTeam } = f;
+      await game.connect(alice).createLeagueGame(core, await commitFor(game, alice, 1n, aliceTeam));
+      await game.connect(keeper).updatePrices([core], [USD("0.07")]);
+      const b0 = await core.balanceOf(bob);
+      await game.connect(bob).joinGame(0, bobTeam.contracts, bobTeam.ids);
+      expect(b0 - (await core.balanceOf(bob))).to.equal(E(2));
+      expect(await game.entryFeeFor(core)).to.equal(E(0.1) * 10n ** 18n / USD("0.07")); // new games use the new price
+    });
+
+    it("stale prices block new league games in that token until the keeper updates", async function () {
+      const f = await oracleFixture();
+      const { game, core, alice, keeper, aliceTeam } = f;
+      await time.increase(86400 + 1);
+      await expect(game.connect(alice).createLeagueGame(core, await commitFor(game, alice, 1n, aliceTeam)))
+        .to.be.revertedWithCustomError(game, "LeaguePriceStale");
+      await game.connect(keeper).updatePrices([core], [USD("0.05")]);
+      await game.connect(alice).createLeagueGame(core, await commitFor(game, alice, 1n, aliceTeam));
+    });
+
+    it("keeper limits: max +/-50% per update, no first price, keeper or owner only", async function () {
+      const f = await oracleFixture();
+      const { game, core, club, keeper, carol, feeTok } = f;
+      await game.connect(keeper).updatePrices([core], [USD("0.075")]); // +50% ok
+      await game.connect(keeper).updatePrices([core], [USD("0.0375")]); // -50% ok
+      await expect(game.connect(keeper).updatePrices([core], [USD("0.06")])).to.be.revertedWithCustomError(game, "PriceMoveTooLarge"); // +60%
+      await expect(game.connect(keeper).updatePrices([core], [USD("0.018")])).to.be.revertedWithCustomError(game, "PriceMoveTooLarge"); // -52%
+      await expect(game.connect(keeper).updatePrices([core], [0])).to.be.revertedWithCustomError(game, "BadPrice");
+      await expect(game.connect(carol).updatePrices([core], [USD("0.05")])).to.be.revertedWithCustomError(game, "NotPriceKeeper");
+      await expect(game.connect(keeper).updatePrices([core, club], [USD("0.05")])).to.be.revertedWithCustomError(game, "LengthMismatch");
+      await expect(game.connect(keeper).updatePrices([carol.address], [USD("1")])).to.be.revertedWithCustomError(game, "NotLeagueToken");
+      // a new league token's first price must come from the owner
+      await game.configureLeagueToken(feeTok, true, 0);
+      await expect(game.connect(keeper).updatePrices([feeTok], [USD("1")])).to.be.revertedWithCustomError(game, "PriceMoveTooLarge");
+      await game.updatePrices([core], [USD("5")]); // owner: any correction
+      expect((await game.leagueToken(core)).usdPrice).to.equal(USD("5"));
+      await game.setPriceKeeper(ZERO);
+      await expect(game.connect(keeper).updatePrices([core], [USD("5")])).to.be.revertedWithCustomError(game, "NotPriceKeeper");
+    });
+
+    it("scales by token decimals", async function () {
+      const f = await oracleFixture();
+      const { game } = f;
+      const six = await (await ethers.getContractFactory("CCMockToken6")).deploy();
+      await game.configureLeagueToken(six, true, 0);
+      await game.updatePrices([six], [USD("1")]); // $1 per token
+      expect(await game.entryFeeFor(six)).to.equal(100000n); // 0.10 tokens at 6 decimals
+    });
+
+    it("setting the USD price to 0 switches back to manual fees; closed tokens stay closed", async function () {
+      const f = await oracleFixture();
+      const { game, core, club } = f;
+      await game.setLeagueEntryUsd(0);
+      expect(await game.entryFeeFor(core)).to.equal(ENTRY);
+      await game.configureLeagueToken(club, false, CLUB_ENTRY);
+      await expect(game.entryFeeFor(club)).to.be.revertedWithCustomError(game, "LeagueClosed");
+    });
+
+    it("price max age is owner-set within 1h..7d", async function () {
+      const f = await oracleFixture();
+      const { game, keeper } = f;
+      await expect(game.setPriceMaxAge(3599)).to.be.revertedWithCustomError(game, "BadMaxAge");
+      await expect(game.setPriceMaxAge(7 * 86400 + 1)).to.be.revertedWithCustomError(game, "BadMaxAge");
+      await expect(game.connect(keeper).setLeagueEntryUsd(1)).to.be.revertedWithCustomError(game, "OwnableUnauthorizedAccount");
+      await game.setPriceMaxAge(3600);
     });
   });
 });

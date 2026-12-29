@@ -69,3 +69,16 @@ contract CCMockToken is ERC20 {
         _mint(to, amount);
     }
 }
+
+/// @dev Test-only 6-decimal token (decimal scaling of USD-matched league fees).
+contract CCMockToken6 is ERC20 {
+    constructor() ERC20("Six", "SIX") {}
+
+    function decimals() public pure override returns (uint8) {
+        return 6;
+    }
+
+    function mint(address to, uint256 amount) external {
+        _mint(to, amount);
+    }
+}

@@ -2,6 +2,7 @@
 pragma solidity ^0.8.24;
 
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import "@openzeppelin/contracts/token/ERC721/IERC721.sol";
 import "@openzeppelin/contracts/access/Ownable2Step.sol";
@@ -21,8 +22,14 @@ import "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
  *            directly; wins are counted on-chain and after each week (Monday 00:00 UTC) the
  *            top 3 take 60% / 20% / 10% of the pot, the rest goes to the league treasury.
  *            Several league tokens (e.g. CORE and CLUB) can run side by side: each has its own
- *            entry fee and its own weekly pot, but there is ONE leaderboard, and each place is
- *            paid its share of EVERY token's pot.
+ *            weekly pot, but there is ONE leaderboard, and each place is paid its share of
+ *            EVERY token's pot. To keep that fair, entry fees are VALUE-MATCHED: the owner sets
+ *            a USD entry price and a price keeper (off-chain oracle) posts each token's USD
+ *            price, so a battle costs the same value in any token. Guards: a token whose price
+ *            is older than priceMaxAge can't open new league games; a keeper update can move a
+ *            price by at most MAX_PRICE_MOVE_BPS (larger corrections need the owner); the fee is
+ *            fixed per game at creation. With no USD price set, the owner's manual per-token
+ *            fees apply instead.
  *            Ranking: most counted wins, then FEWER league games played, then earliest to
  *            reach their final win. Only the first MAX_COUNTED_WINS_PER_OPPONENT wins against
  *            the same opponent count each week (anti self-play farming). Places nobody filled
@@ -82,6 +89,9 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
     uint16 public constant PRIZE_2ND_BPS = 2000;
     uint16 public constant PRIZE_3RD_BPS = 1000;
     uint8 public constant MAX_LEAGUE_TOKENS = 4; // bounds the per-token loop in week finalization
+    uint16 public constant MAX_PRICE_MOVE_BPS = 5000; // keeper updates: at most +/-50% per update
+    uint32 public constant MIN_PRICE_MAX_AGE = 1 hours;
+    uint32 public constant MAX_PRICE_MAX_AGE = 7 days;
     // Treasury gets the remaining 10% (plus rounding dust).
 
     bytes32 private constant DOMAIN_TYPEHASH =
@@ -139,6 +149,15 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
         uint128 feeMinPot; // no fee on pots below this
     }
 
+    struct LeagueToken {
+        bool listed;
+        bool open; // accepting new league games
+        uint8 decimals;
+        uint64 priceUpdatedAt;
+        uint128 manualEntryFee; // used only while leagueEntryUsd == 0
+        uint128 usdPrice; // USD per 1 whole token, 1e18-scaled (from the price keeper)
+    }
+
     struct PlayerWeek {
         uint32 wins; // counted wins (per-opponent cap applied)
         uint32 games; // league games settled this week (wins, losses, ties, forfeits)
@@ -158,6 +177,10 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
 
     mapping(address => TokenConfig) public tokenConfig;
     mapping(address => bool) public allowedCollection;
+    /// When each collection was last whitelisted / de-whitelisted. Lets player 1 still reveal a team
+    /// committed while its collection was whitelisted, even if it was removed mid-game.
+    mapping(address => uint64) public collectionAllowedSince;
+    mapping(address => uint64) public collectionRemovedAt;
     /// Everything held on behalf of players, per token: unsettled stakes/entries, league pots,
     /// unclaimed prizes. rescueExcess can never dip into it.
     mapping(address => uint256) public escrowed;
@@ -168,12 +191,15 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
     uint16 public feeBps;
     uint32 public revealWindow = 48 hours;
 
-    /// Per player per battle, per league token; 0 = closed to new league games in that token.
-    mapping(address => uint128) public leagueEntryFee;
+    mapping(address => LeagueToken) public leagueToken;
     /// Every token ever enabled for the league (append-only, so no pot is ever forgotten).
     address[] internal _leagueTokens;
-    mapping(address => bool) public isLeagueToken;
     address public leagueTreasury;
+    /// League entry price per player per battle in USD, 1e18-scaled (0.1e18 = $0.10).
+    /// 0 = value matching off; each token's manualEntryFee applies.
+    uint128 public leagueEntryUsd;
+    address public priceKeeper;
+    uint32 public priceMaxAge = 1 days;
 
     mapping(uint256 => WeekInfo) internal _weeks;
     /// week => token => pot
@@ -203,7 +229,11 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
     event RevealWindowUpdated(uint32 revealWindow);
     event TokenConfigured(address indexed token, bool allowed, bool burnViaZero, uint128 minStake, uint128 feeMinPot);
     event CollectionConfigured(address indexed collection, bool allowed);
-    event LeagueTokenConfigured(address indexed token, uint128 entryFee);
+    event LeagueTokenConfigured(address indexed token, bool open, uint128 manualEntryFee);
+    event LeagueEntryUsdUpdated(uint128 usd);
+    event PriceKeeperUpdated(address keeper);
+    event PriceMaxAgeUpdated(uint32 maxAge);
+    event PriceUpdated(address indexed token, uint128 usdPrice, address by);
     event LeagueTreasuryUpdated(address treasury);
     event ExcessRescued(address indexed token, address indexed to, uint256 amount);
 
@@ -232,6 +262,13 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
     error NothingToRescue();
     error LeagueClosed();
     error TooManyLeagueTokens();
+    error NotLeagueToken();
+    error LeaguePriceStale();
+    error PriceMoveTooLarge();
+    error NotPriceKeeper();
+    error BadPrice();
+    error LengthMismatch();
+    error BadMaxAge();
     error WeekNotOver();
     error AlreadyFinalized();
     error NothingToClaim();
@@ -303,6 +340,19 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
         return (_weeks[week], _weekPlayers[week].length);
     }
 
+    /// What each player pays for a new league battle in token right now (reverts if closed/stale).
+    function entryFeeFor(address token) public view returns (uint256 fee) {
+        LeagueToken memory lt = leagueToken[token];
+        if (!lt.open) revert LeagueClosed();
+        if (leagueEntryUsd == 0) {
+            fee = lt.manualEntryFee;
+        } else {
+            if (lt.usdPrice == 0 || block.timestamp > uint256(lt.priceUpdatedAt) + priceMaxAge) revert LeaguePriceStale();
+            fee = (uint256(leagueEntryUsd) * (10 ** lt.decimals)) / lt.usdPrice;
+        }
+        if (fee == 0) revert LeagueClosed();
+    }
+
     function leagueTokens() external view returns (address[] memory) {
         return _leagueTokens;
     }
@@ -338,9 +388,7 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
 
     /// League battle in one league token (player 2 will pay the same token and amount).
     function createLeagueGame(address token, bytes32 commit1) external nonReentrant whenNotPaused returns (uint256) {
-        uint128 fee = leagueEntryFee[token];
-        if (fee == 0) revert LeagueClosed();
-        return _create(Mode.League, token, fee, 0, commit1);
+        return _create(Mode.League, token, entryFeeFor(token), 0, commit1);
     }
 
     function joinGame(uint256 gameId, address[3] calldata nftContracts, uint256[3] calldata nftIds)
@@ -351,7 +399,7 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
         Game storage g = _games[gameId];
         if (g.status != Status.Open) revert BadStatus();
         if (msg.sender == g.player1) revert CannotJoinOwnGame();
-        _checkTeam(msg.sender, nftContracts, nftIds);
+        _checkTeam(msg.sender, nftContracts, nftIds, 0);
 
         _pull(g.stakeToken, msg.sender, g.stakeAmount);
 
@@ -377,7 +425,7 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
         if (g.status != Status.Joined || g.team1Revealed) revert BadStatus();
         if (block.timestamp > g.revealDeadline) revert RevealClosed();
         if (computeCommit(g.player1, salt, nftContracts, nftIds) != g.commit1) revert BadReveal();
-        _checkTeam(g.player1, nftContracts, nftIds);
+        _checkTeam(g.player1, nftContracts, nftIds, g.createdAt);
         // One person can't field the same NFTs on both sides by moving them between wallets.
         for (uint256 i = 0; i < 3; i++) {
             for (uint256 j = 0; j < 3; j++) {
@@ -497,24 +545,71 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
         emit TokenConfigured(token, allowed, burnViaZero, minStake, feeMinPot);
     }
 
+    /// Whitelist / de-whitelist an NFT collection for teams. Removal applies to new teams at once;
+    /// a player 1 team committed while the collection was whitelisted can still be revealed.
     function setCollection(address collection, bool allowed) external onlyOwner {
         if (collection == address(0)) revert ZeroAddress();
+        if (allowed && !allowedCollection[collection]) collectionAllowedSince[collection] = uint64(block.timestamp);
+        if (!allowed && allowedCollection[collection]) collectionRemovedAt[collection] = uint64(block.timestamp);
         allowedCollection[collection] = allowed;
         emit CollectionConfigured(collection, allowed);
     }
 
-    /// Enables a league token / changes its entry fee (applies to league games created after the
-    /// call). entryFee 0 closes that token to new league games; existing ones still settle and its
-    /// pots are still paid out. A token stays on the list once added (at most MAX_LEAGUE_TOKENS).
-    function configureLeagueToken(address token, uint128 entryFee) external onlyOwner {
+    /// Adds a league token or opens/closes it. manualEntryFee is only used while leagueEntryUsd
+    /// is 0. Closing only stops new league games; existing ones settle and pots are still paid.
+    /// A token stays on the list once added (at most MAX_LEAGUE_TOKENS).
+    function configureLeagueToken(address token, bool open, uint128 manualEntryFee) external onlyOwner {
         if (token == address(0)) revert ZeroAddress();
-        if (!isLeagueToken[token]) {
+        LeagueToken storage lt = leagueToken[token];
+        if (!lt.listed) {
             if (_leagueTokens.length >= MAX_LEAGUE_TOKENS) revert TooManyLeagueTokens();
-            isLeagueToken[token] = true;
+            lt.listed = true;
+            lt.decimals = IERC20Metadata(token).decimals();
             _leagueTokens.push(token);
         }
-        leagueEntryFee[token] = entryFee;
-        emit LeagueTokenConfigured(token, entryFee);
+        lt.open = open;
+        lt.manualEntryFee = manualEntryFee;
+        emit LeagueTokenConfigured(token, open, manualEntryFee);
+    }
+
+    /// USD entry price per player per battle (1e18-scaled); 0 switches back to manual fees.
+    function setLeagueEntryUsd(uint128 usd) external onlyOwner {
+        leagueEntryUsd = usd;
+        emit LeagueEntryUsdUpdated(usd);
+    }
+
+    function setPriceKeeper(address keeper) external onlyOwner {
+        priceKeeper = keeper; // address(0) = only the owner can post prices
+        emit PriceKeeperUpdated(keeper);
+    }
+
+    function setPriceMaxAge(uint32 maxAge) external onlyOwner {
+        if (maxAge < MIN_PRICE_MAX_AGE || maxAge > MAX_PRICE_MAX_AGE) revert BadMaxAge();
+        priceMaxAge = maxAge;
+        emit PriceMaxAgeUpdated(maxAge);
+    }
+
+    /// Posts USD prices (USD per 1 whole token, 1e18-scaled). The keeper may move each price at
+    /// most MAX_PRICE_MOVE_BPS per update; the owner may set any price (first price, corrections).
+    function updatePrices(address[] calldata tokens, uint128[] calldata usdPrices) external {
+        bool isOwner = msg.sender == owner();
+        if (!isOwner && (msg.sender != priceKeeper || priceKeeper == address(0))) revert NotPriceKeeper();
+        if (tokens.length != usdPrices.length) revert LengthMismatch();
+        for (uint256 i = 0; i < tokens.length; i++) {
+            LeagueToken storage lt = leagueToken[tokens[i]];
+            if (!lt.listed) revert NotLeagueToken();
+            uint256 p = usdPrices[i];
+            if (p == 0) revert BadPrice();
+            if (!isOwner) {
+                uint256 old = lt.usdPrice;
+                if (old == 0) revert PriceMoveTooLarge(); // first price comes from the owner
+                uint256 maxMove = (old * MAX_PRICE_MOVE_BPS) / 10_000;
+                if (p > old + maxMove || p + maxMove < old) revert PriceMoveTooLarge();
+            }
+            lt.usdPrice = usdPrices[i];
+            lt.priceUpdatedAt = uint64(block.timestamp);
+            emit PriceUpdated(tokens[i], usdPrices[i], msg.sender);
+        }
     }
 
     function setLeagueTreasury(address treasury) external onlyOwner {
@@ -580,9 +675,19 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
         if (IERC20(token).balanceOf(address(this)) - before != amount) revert FeeOnTransferToken();
     }
 
-    function _checkTeam(address player, address[3] calldata nftContracts, uint256[3] calldata nftIds) internal view {
+    /// committedAt != 0: also accept a collection removed from the whitelist after that time, if it
+    /// was already whitelisted at that time (player 1's team, committed at game creation).
+    function _checkTeam(address player, address[3] calldata nftContracts, uint256[3] calldata nftIds, uint64 committedAt)
+        internal
+        view
+    {
         for (uint256 i = 0; i < 3; i++) {
-            if (!allowedCollection[nftContracts[i]]) revert CollectionNotAllowed();
+            address c = nftContracts[i];
+            if (!allowedCollection[c]) {
+                bool grandfathered = committedAt != 0 && collectionRemovedAt[c] > committedAt
+                    && collectionAllowedSince[c] <= committedAt && collectionAllowedSince[c] != 0;
+                if (!grandfathered) revert CollectionNotAllowed();
+            }
             for (uint256 j = 0; j < i; j++) {
                 if (nftContracts[i] == nftContracts[j] && nftIds[i] == nftIds[j]) revert DuplicateNft();
             }

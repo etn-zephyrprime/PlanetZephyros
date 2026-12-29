@@ -6,7 +6,7 @@
 //       Solidity: 0.8.24, optimization enabled (200 runs), EVM Version: london, viaIR enabled.
 //     London, not cancun: Electroneum's EVM does not support PUSH0/MCOPY (see hardhat.config.js).
 //     If USE_MOCKS is true, also compile contracts/coreclash/mocks/CoreClashMocks.sol.
-//     Fill in the CLUB amounts below first (the script stops until you do).
+//     Fill in every REQUIRED value below first (the script stops until you do).
 //  2. Set RESOLVER below to the address of a FRESH backend key. Don't reuse the V1 backend key
 //     (0x21e00566…). The resolver signs game results. It can only choose between the two
 //     players of a fully revealed game and can never move escrowed stakes, but it still
@@ -42,16 +42,29 @@ const CORE_FEE_MIN_POT: string = '10' // V1's threshold: no fee on pots under 10
 
 // CLUB stake config (staked mode). CLUB rejects transfer(address(0)), so its burn share goes to
 // 0x...dEaD (same as ArgusV2's CLUB burn). Whole CLUB. REQUIRED: CLUB isn't priced like CORE,
-// so pick amounts of similar value — the script refuses to run while these are ''.
+// so pick amounts of similar value. The script refuses to run while any REQUIRED value is ''.
 const CLUB_MIN_STAKE: string = ''
 const CLUB_FEE_MIN_POT: string = ''
 
-// Weekly league mode: each player pays the token's entry fee per battle into that token's weekly
-// pot. A battle is always CORE vs CORE or CLUB vs CLUB. ONE leaderboard: the weekly top 3 by wins
-// get 60% / 20% / 10% of EACH pot, the rest goes to LEAGUE_TREASURY ('' = the deployer wallet).
-// Whole tokens; '0' = that token's league closed.
-const CORE_LEAGUE_ENTRY_FEE: string = '1'
-const CLUB_LEAGUE_ENTRY_FEE: string = '' // REQUIRED, see above
+// Weekly league mode: each player pays the entry fee per battle into that token's weekly pot. A battle
+// is always CORE vs CORE or CLUB vs CLUB. ONE leaderboard: the weekly top 3 by wins get 60% / 20% /
+// 10% of EACH pot, the rest goes to LEAGUE_TREASURY ('' = the deployer wallet).
+//
+// Entry fees are VALUE-MATCHED: every league battle costs LEAGUE_ENTRY_USD, in CORE or in CLUB,
+// at the prices your oracle posts. PRICE_KEEPER is the oracle's wallet (a fresh key, like RESOLVER).
+// It must post each token's price at least every PRICE_MAX_AGE_HOURS, or new league games in that
+// token pause until it does. It can move a price at most +/-50% per update. The first prices
+// are posted by this script (as owner) from CORE_USD_PRICE / CLUB_USD_PRICE: current USD per
+// 1 whole token, e.g. '0.0123'.
+const LEAGUE_ENTRY_USD: string = '0.10'
+const PRICE_KEEPER: string = '0x0000000000000000000000000000000000000000' // REQUIRED
+const PRICE_MAX_AGE_HOURS: number = 24
+const CORE_USD_PRICE: string = '' // REQUIRED
+const CLUB_USD_PRICE: string = '' // REQUIRED
+// Manual fallback fees (whole tokens), only used if you ever turn value matching off with
+// setLeagueEntryUsd(0). '0' = that token's league closes while matching is off.
+const CORE_LEAGUE_MANUAL_FEE: string = '1'
+const CLUB_LEAGUE_MANUAL_FEE: string = '0'
 const LEAGUE_TREASURY: string = ''
 
 const MAINNET_CORE: string = '0x309B916b3A90cb3E071697Ea9680e9217A30066f'
@@ -73,8 +86,14 @@ const waitTx = async (tx: any) => {
 
 ;(async () => {
   try {
-    if (CLUB_MIN_STAKE === '' || CLUB_FEE_MIN_POT === '' || CLUB_LEAGUE_ENTRY_FEE === '') {
-      throw new Error('Set CLUB_MIN_STAKE, CLUB_FEE_MIN_POT and CLUB_LEAGUE_ENTRY_FEE at the top of this script.')
+    if (CLUB_MIN_STAKE === '' || CLUB_FEE_MIN_POT === '' || CORE_USD_PRICE === '' || CLUB_USD_PRICE === '') {
+      throw new Error('Set CLUB_MIN_STAKE, CLUB_FEE_MIN_POT, CORE_USD_PRICE and CLUB_USD_PRICE at the top of this script.')
+    }
+    if (PRICE_KEEPER === ZERO_ADDRESS) {
+      throw new Error('Set PRICE_KEEPER at the top of this script (address of the oracle key).')
+    }
+    if (PRICE_KEEPER.toLowerCase().startsWith('0x21e00566')) {
+      throw new Error('PRICE_KEEPER is the V1 backend key. Generate a fresh key for V2.')
     }
     if (RESOLVER === ZERO_ADDRESS) {
       throw new Error('Set RESOLVER at the top of this script (address of the new backend key) before running.')
@@ -141,10 +160,19 @@ const waitTx = async (tx: any) => {
       console.log(`Collection allowed: ${label} ${address}`)
     }
     const treasury = LEAGUE_TREASURY === '' ? signerAddress : LEAGUE_TREASURY
-    await waitTx(game.configureLeagueToken(core, ethers.utils.parseEther(CORE_LEAGUE_ENTRY_FEE)))
-    await waitTx(game.configureLeagueToken(club, ethers.utils.parseEther(CLUB_LEAGUE_ENTRY_FEE)))
+    await waitTx(game.configureLeagueToken(core, true, ethers.utils.parseEther(CORE_LEAGUE_MANUAL_FEE)))
+    await waitTx(game.configureLeagueToken(club, true, ethers.utils.parseEther(CLUB_LEAGUE_MANUAL_FEE)))
     await waitTx(game.setLeagueTreasury(treasury))
-    console.log(`League: entry ${CORE_LEAGUE_ENTRY_FEE} CORE / ${CLUB_LEAGUE_ENTRY_FEE} CLUB per player, treasury ${treasury}`)
+    await waitTx(game.setPriceKeeper(PRICE_KEEPER))
+    await waitTx(game.setPriceMaxAge(PRICE_MAX_AGE_HOURS * 3600))
+    await waitTx(
+      game.updatePrices([core, club], [ethers.utils.parseEther(CORE_USD_PRICE), ethers.utils.parseEther(CLUB_USD_PRICE)]),
+    )
+    await waitTx(game.setLeagueEntryUsd(ethers.utils.parseEther(LEAGUE_ENTRY_USD)))
+    const coreFee = ethers.utils.formatEther(await game.entryFeeFor(core))
+    const clubFee = ethers.utils.formatEther(await game.entryFeeFor(club))
+    console.log(`League: ${LEAGUE_ENTRY_USD} per player per battle = ${coreFee} CORE / ${clubFee} CLUB right now`)
+    console.log(`League: price keeper ${PRICE_KEEPER} (max age ${PRICE_MAX_AGE_HOURS}h), treasury ${treasury}`)
     await waitTx(game.setFeeBps(FEE_BPS))
     await waitTx(game.setRevealWindow(REVEAL_WINDOW_SECONDS))
     console.log(`Configured: fee ${FEE_BPS} bps, reveal window ${REVEAL_WINDOW_SECONDS}s, min stake ${CORE_MIN_STAKE} CORE / ${CLUB_MIN_STAKE} CLUB`)
@@ -154,7 +182,8 @@ const waitTx = async (tx: any) => {
     if (!cfg.allowed || !cfg.burnViaZero) throw new Error('CORE token config did not apply')
     const clubCfg = await game.tokenConfig(club)
     if (!clubCfg.allowed || clubCfg.burnViaZero) throw new Error('CLUB token config did not apply')
-    if (!(await game.isLeagueToken(core)) || !(await game.isLeagueToken(club))) throw new Error('League tokens did not apply')
+    if (!(await game.leagueToken(core)).open || !(await game.leagueToken(club)).open) throw new Error('League tokens did not apply')
+    if ((await game.priceKeeper()).toLowerCase() !== PRICE_KEEPER.toLowerCase()) throw new Error('Price keeper mismatch')
     if ((await game.resolver()).toLowerCase() !== RESOLVER.toLowerCase()) throw new Error('Resolver mismatch')
     for (const address of Object.values(collections)) {
       if (!(await game.allowedCollection(address))) throw new Error(`Collection ${address} not allowed`)
