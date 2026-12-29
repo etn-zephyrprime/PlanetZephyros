@@ -73,8 +73,10 @@ const MAINNET_COLLECTIONS: { [label: string]: string } = {
   'Verdant Kin (VKIN)': '0x3fc7665B1F6033FF901405CdDF31C2E04B8A2AB4',
   'Verdant Queen (VQLE)': '0x8cFBB04c54d35e2e8471Ad9040D40D73C08136f0',
   'Aether Scions (SCIONS)': '0xAc620b1A3dE23F4EB0A69663613baBf73F6C535D',
-  'Guardians of Erevos (EVG)': '0x5C81a5609EaeEF7962F1D089D6343F9790387901',
 }
+// Guardians of Erevos (EVG) is a COMPROMISED collection and is no longer part of Core Clash. It must never be
+// whitelisted: the script refuses to, and the backend treats an EVG card as breaking the team rules anyway.
+const COMPROMISED_COLLECTIONS: string[] = ['0x5C81a5609EaeEF7962F1D089D6343F9790387901']
 
 const MAINNET_CHAIN_ID = 52014
 const TESTNET_CHAIN_ID = 5201420
@@ -156,6 +158,9 @@ const waitTx = async (tx: any) => {
       ),
     )
     for (const [label, address] of Object.entries(collections)) {
+      if (COMPROMISED_COLLECTIONS.some((c) => c.toLowerCase() === address.toLowerCase())) {
+        throw new Error(`${label} ${address} is a compromised collection and must not be whitelisted`)
+      }
       await waitTx(game.setCollection(address, true))
       console.log(`Collection allowed: ${label} ${address}`)
     }
@@ -187,6 +192,9 @@ const waitTx = async (tx: any) => {
     if ((await game.resolver()).toLowerCase() !== RESOLVER.toLowerCase()) throw new Error('Resolver mismatch')
     for (const address of Object.values(collections)) {
       if (!(await game.allowedCollection(address))) throw new Error(`Collection ${address} not allowed`)
+    }
+    for (const address of COMPROMISED_COLLECTIONS) {
+      if (await game.allowedCollection(address)) throw new Error(`Compromised collection ${address} is whitelisted`)
     }
 
     if (signerAddress.toLowerCase() !== OWNER.toLowerCase()) {
