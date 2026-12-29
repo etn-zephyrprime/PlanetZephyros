@@ -35,8 +35,14 @@ import "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
  *            the same opponent count each week (anti self-play farming). Places nobody filled
  *            roll into the pot of the week being played when the week is finalized.
  *
- * A battle is always fought in a single token: player 2 pays exactly what player 1 paid, in the
- * same token, in both modes, so values are never mismatched (never CORE vs CLUB).
+ * Tokens per battle:
+ *   Staked — always one token: player 2 pays exactly what player 1 staked, in the same token
+ *            (joinGame only). The winner takes the opponent's stake, so mixing would let an
+ *            oracle price decide real payouts; same-token stakes need no price at all.
+ *   League — player 2 may pay in ANY open league token (joinLeagueGame), at that token's current
+ *            USD-matched entry fee; or in player 1's token and amount (joinGame). Each fee goes
+ *            into its own token's pot and nobody takes the opponent's tokens, so a small price
+ *            gap between the two fees can't be turned into profit.
  *
  * FLOW (both modes; one wallet transaction per player, no salt handling for anyone)
  *   1. create      — player 1 pays and commits to a HIDDEN team (hash of salt + team).
@@ -135,7 +141,9 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
         uint32 revealWindow; // snapshot at creation
         address stakeToken;
         Mode mode;
-        uint256 stakeAmount; // per player: the stake (Staked) or the entry fee (League)
+        uint256 stakeAmount; // player 1's stake (Staked) or entry fee (League), in stakeToken
+        address stakeToken2; // player 2's token: == stakeToken, except mixed-token league games
+        uint256 stakeAmount2; // player 2's payment, in stakeToken2
         bytes32 commit1;
         bytes32 team2Hash;
         address[3] team2Contracts;
@@ -213,7 +221,7 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
     // ---------------------------------------------------------------- events
 
     event GameCreated(uint256 indexed gameId, address indexed player1, Mode mode, address stakeToken, uint256 stakeAmount, bytes32 commit1);
-    event GameJoined(uint256 indexed gameId, address indexed player2, address[3] nftContracts, uint256[3] nftIds, uint64 revealDeadline);
+    event GameJoined(uint256 indexed gameId, address indexed player2, address token, uint256 amount, address[3] nftContracts, uint256[3] nftIds, uint64 revealDeadline);
     event TeamRevealed(uint256 indexed gameId, address indexed player1, address[3] nftContracts, uint256[3] nftIds);
     event GameSettled(uint256 indexed gameId, address indexed winner, Outcome outcome, uint256 pot, uint256 fee);
     event GameCancelled(uint256 indexed gameId, address indexed by);
@@ -263,6 +271,7 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
     error LeagueClosed();
     error TooManyLeagueTokens();
     error NotLeagueToken();
+    error NotLeagueGame();
     error LeaguePriceStale();
     error PriceMoveTooLarge();
     error NotPriceKeeper();
@@ -391,27 +400,52 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
         return _create(Mode.League, token, entryFeeFor(token), 0, commit1);
     }
 
+    /// Join paying exactly player 1's token and amount (the only way to join a staked game).
     function joinGame(uint256 gameId, address[3] calldata nftContracts, uint256[3] calldata nftIds)
         external
         nonReentrant
         whenNotPaused
     {
         Game storage g = _games[gameId];
+        _join(gameId, g, g.stakeToken, g.stakeAmount, nftContracts, nftIds);
+    }
+
+    /// Join a LEAGUE game paying in any open league token, at its current USD-matched entry fee.
+    function joinLeagueGame(uint256 gameId, address token, address[3] calldata nftContracts, uint256[3] calldata nftIds)
+        external
+        nonReentrant
+        whenNotPaused
+    {
+        Game storage g = _games[gameId];
+        if (g.mode != Mode.League) revert NotLeagueGame();
+        _join(gameId, g, token, entryFeeFor(token), nftContracts, nftIds);
+    }
+
+    function _join(
+        uint256 gameId,
+        Game storage g,
+        address token,
+        uint256 amount,
+        address[3] calldata nftContracts,
+        uint256[3] calldata nftIds
+    ) internal {
         if (g.status != Status.Open) revert BadStatus();
         if (msg.sender == g.player1) revert CannotJoinOwnGame();
         _checkTeam(msg.sender, nftContracts, nftIds, 0);
 
-        _pull(g.stakeToken, msg.sender, g.stakeAmount);
+        _pull(token, msg.sender, amount);
 
+        g.stakeToken2 = token;
+        g.stakeAmount2 = amount;
         g.player2 = msg.sender;
         g.team2Contracts = nftContracts;
         g.team2Ids = nftIds;
         g.team2Hash = teamHash(nftContracts, nftIds);
         g.revealDeadline = uint64(block.timestamp) + g.revealWindow;
         g.status = Status.Joined;
-        escrowed[g.stakeToken] += g.stakeAmount;
+        escrowed[token] += amount;
 
-        emit GameJoined(gameId, msg.sender, nftContracts, nftIds, g.revealDeadline);
+        emit GameJoined(gameId, msg.sender, token, amount, nftContracts, nftIds, g.revealDeadline);
     }
 
     /// Callable by anyone holding the salt — normally the backend, right after the join.
@@ -705,11 +739,11 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
 
     function _refundBoth(uint256 gameId, Game storage g) internal {
         g.status = Status.Settled;
-        IERC20 token = IERC20(g.stakeToken);
-        escrowed[g.stakeToken] -= g.stakeAmount * 2;
-        token.safeTransfer(g.player1, g.stakeAmount);
-        token.safeTransfer(g.player2, g.stakeAmount);
-        emit GameSettled(gameId, address(0), Outcome.Refund, g.stakeAmount * 2, 0);
+        escrowed[g.stakeToken] -= g.stakeAmount;
+        escrowed[g.stakeToken2] -= g.stakeAmount2;
+        IERC20(g.stakeToken).safeTransfer(g.player1, g.stakeAmount);
+        IERC20(g.stakeToken2).safeTransfer(g.player2, g.stakeAmount2);
+        emit GameSettled(gameId, address(0), Outcome.Refund, g.stakeToken == g.stakeToken2 ? g.stakeAmount + g.stakeAmount2 : 0, 0);
     }
 
     function _resolve(uint256 gameId, Game storage g, address winner) internal {
@@ -720,7 +754,8 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
 
         if (g.mode == Mode.League) {
             _recordLeague(gameId, g, winner);
-            emit GameSettled(gameId, winner, outcome, g.stakeAmount * 2, 0);
+            // pot reported only for single-token games (a CORE + CLUB sum would be meaningless)
+            emit GameSettled(gameId, winner, outcome, g.stakeToken == g.stakeToken2 ? g.stakeAmount + g.stakeAmount2 : 0, 0);
         } else {
             _payoutStaked(gameId, g, winner, outcome);
         }
@@ -761,7 +796,8 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
     /// Both entries move from game escrow into the current week's pot (still escrowed).
     function _recordLeague(uint256 gameId, Game storage g, address winner) internal {
         uint256 week = currentWeek();
-        weekPot[week][g.stakeToken] += g.stakeAmount * 2;
+        weekPot[week][g.stakeToken] += g.stakeAmount;
+        weekPot[week][g.stakeToken2] += g.stakeAmount2;
 
         PlayerWeek storage p1 = _touchPlayer(week, g.player1);
         PlayerWeek storage p2 = _touchPlayer(week, g.player2);

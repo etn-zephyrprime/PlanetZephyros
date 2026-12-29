@@ -464,6 +464,71 @@ describe("CoreClashGameV2 — weekly league", function () {
       await expect(game.entryFeeFor(club)).to.be.revertedWithCustomError(game, "LeagueClosed");
     });
 
+    it("mixed tokens in league: each player pays $0.10 in their own token, into that token's pot", async function () {
+      const f = await oracleFixture();
+      const { game, core, club, alice, bob, resolver, treasury, aliceTeam, bobTeam } = f;
+      const c0 = await core.balanceOf(bob), k0 = await club.balanceOf(bob);
+      await game.connect(alice).createLeagueGame(core, await commitFor(game, alice, 1n, aliceTeam));
+      await expect(game.connect(bob).joinLeagueGame(0, club, bobTeam.contracts, bobTeam.ids))
+        .to.emit(game, "GameJoined");
+      expect(await core.balanceOf(bob)).to.equal(c0);
+      expect(k0 - (await club.balanceOf(bob))).to.equal(E("0.2"));
+      await game.revealTeam1(0, 1n, aliceTeam.contracts, aliceTeam.ids);
+      await game.settle(0, bob.address, await signResult(game, resolver, 0, bob.address));
+      const week = await game.currentWeek();
+      expect(await game.weekPot(week, core)).to.equal(E(2));
+      expect(await game.weekPot(week, club)).to.equal(E("0.2"));
+      expect((await game.playerWeek(week, bob)).wins).to.equal(1);
+      await endWeek(f);
+      await game.finalizeWeek(week, 100);
+      expect(await game.claimable(bob, core)).to.equal(E("1.2"));
+      expect(await game.claimable(bob, club)).to.equal(E("0.12"));
+      expect(await game.claimable(treasury, club)).to.equal(E("0.02")); // 10%
+      const now = await game.currentWeek();
+      expect(await game.weekPot(now, club)).to.equal(E("0.06")); // unfilled 2nd + 3rd roll over
+      expect(await game.weekPot(now, core)).to.equal(E("0.6"));
+    });
+
+    it("mixed-token refund returns each player's own token", async function () {
+      const f = await oracleFixture();
+      const { game, core, club, alice, bob, aliceTeam, bobTeam } = f;
+      const a0 = await core.balanceOf(alice), b0 = await club.balanceOf(bob);
+      await game.connect(alice).createLeagueGame(core, await commitFor(game, alice, 1n, aliceTeam));
+      await game.connect(bob).joinLeagueGame(0, club, bobTeam.contracts, bobTeam.ids);
+      await game.revealTeam1(0, 1n, aliceTeam.contracts, aliceTeam.ids);
+      await time.increase(48 * 3600 + 7 * 86400 + 2);
+      await game.claimTimeout(0);
+      expect(await core.balanceOf(alice)).to.equal(a0);
+      expect(await club.balanceOf(bob)).to.equal(b0);
+      expect(await game.escrowed(core)).to.equal(0);
+      expect(await game.escrowed(club)).to.equal(0);
+    });
+
+    it("staked games can never be joined in another token", async function () {
+      const f = await oracleFixture();
+      const { game, core, club, alice, bob, aliceTeam, bobTeam } = f;
+      await game.connect(alice).createGame(core, E(100), await commitFor(game, alice, 1n, aliceTeam));
+      await expect(game.connect(bob).joinLeagueGame(0, club, bobTeam.contracts, bobTeam.ids))
+        .to.be.revertedWithCustomError(game, "NotLeagueGame");
+      const b0 = await core.balanceOf(bob);
+      await game.connect(bob).joinGame(0, bobTeam.contracts, bobTeam.ids);
+      expect(b0 - (await core.balanceOf(bob))).to.equal(E(100));
+      expect((await game.getGame(0)).stakeToken2).to.equal(core.target);
+    });
+
+    it("joining in a token with a stale price or a closed/non-league token is blocked", async function () {
+      const f = await oracleFixture();
+      const { game, core, club, alice, bob, keeper, feeTok, aliceTeam, bobTeam } = f;
+      await game.connect(alice).createLeagueGame(core, await commitFor(game, alice, 1n, aliceTeam));
+      await expect(game.connect(bob).joinLeagueGame(0, feeTok, bobTeam.contracts, bobTeam.ids))
+        .to.be.revertedWithCustomError(game, "LeagueClosed");
+      await time.increase(86400 + 1);
+      await game.connect(keeper).updatePrices([core], [USD("0.05")]); // only CORE refreshed
+      await expect(game.connect(bob).joinLeagueGame(0, club, bobTeam.contracts, bobTeam.ids))
+        .to.be.revertedWithCustomError(game, "LeaguePriceStale");
+      await game.connect(bob).joinLeagueGame(0, core, bobTeam.contracts, bobTeam.ids);
+    });
+
     it("price max age is owner-set within 1h..7d", async function () {
       const f = await oracleFixture();
       const { game, keeper } = f;
