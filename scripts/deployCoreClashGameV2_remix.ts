@@ -1,4 +1,4 @@
-// Deploys CoreClashGameV2 and applies its configuration, using Remix's injected provider.
+// Deploys CoreClashGameV2 (staked battles + weekly league) and applies its configuration, using Remix's injected provider.
 // Replaces the drained V1 game (0xBB9ec09EAB6D680E2A6c4794C34A9B3C0208fce2), which is not touched.
 //
 // Before running:
@@ -38,6 +38,12 @@ const REVEAL_WINDOW_SECONDS: number = 48 * 3600 // safety net only: the backend 
 // (and shows up in the CORE burn watcher). minStake / feeMinPot are in whole CORE.
 const CORE_MIN_STAKE: string = '1'
 const CORE_FEE_MIN_POT: string = '10' // V1's threshold: no fee on pots under 10 CORE
+
+// Weekly league mode: each player pays LEAGUE_ENTRY_FEE (whole CORE) per battle into the weekly pot;
+// weekly top 3 by wins get 60% / 20% / 10%, the rest goes to LEAGUE_TREASURY. '' = the deployer
+// wallet. Set the fee to '0' to deploy with the league closed. The token can't be changed later.
+const LEAGUE_ENTRY_FEE: string = '1'
+const LEAGUE_TREASURY: string = ''
 
 const MAINNET_CORE: string = '0x309B916b3A90cb3E071697Ea9680e9217A30066f'
 const MAINNET_COLLECTIONS: { [label: string]: string } = {
@@ -108,6 +114,9 @@ const waitTx = async (tx: any) => {
       await waitTx(game.setCollection(address, true))
       console.log(`Collection allowed: ${label} ${address}`)
     }
+    const treasury = LEAGUE_TREASURY === '' ? signerAddress : LEAGUE_TREASURY
+    await waitTx(game.configureLeague(core, ethers.utils.parseEther(LEAGUE_ENTRY_FEE), treasury))
+    console.log(`League: entry ${LEAGUE_ENTRY_FEE} CORE per player, treasury ${treasury}`)
     await waitTx(game.setFeeBps(FEE_BPS))
     await waitTx(game.setRevealWindow(REVEAL_WINDOW_SECONDS))
     console.log(`Configured: fee ${FEE_BPS} bps, reveal window ${REVEAL_WINDOW_SECONDS}s, CORE min stake ${CORE_MIN_STAKE}`)
@@ -115,6 +124,7 @@ const waitTx = async (tx: any) => {
     // Read back so a silent misconfiguration shows up here, not in the first real game.
     const cfg = await game.tokenConfig(core)
     if (!cfg.allowed || !cfg.burnViaZero) throw new Error('CORE token config did not apply')
+    if ((await game.leagueToken()).toLowerCase() !== core.toLowerCase()) throw new Error('League token mismatch')
     if ((await game.resolver()).toLowerCase() !== RESOLVER.toLowerCase()) throw new Error('Resolver mismatch')
     for (const address of Object.values(collections)) {
       if (!(await game.allowedCollection(address))) throw new Error(`Collection ${address} not allowed`)

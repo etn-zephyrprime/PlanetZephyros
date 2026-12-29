@@ -11,31 +11,45 @@ import "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 
 /**
  * @title CoreClashGameV2
- * @notice Two-player staked NFT card battles. Replaces CoreClashTradingCardGame
+ * @notice Two-player NFT card battles, in two modes. Replaces CoreClashTradingCardGame
  *         (0xBB9ec09EAB6D680E2A6c4794C34A9B3C0208fce2).
  *
- * Flow (one wallet transaction per player, no salt handling for anyone):
- *   1. createGame  — player 1 stakes and commits to a HIDDEN team (hash of salt + team).
- *   2. joinGame    — player 2 stakes and submits an OPEN team. Player 1 is already locked in,
- *                    so there is nothing for player 2 to counter-pick, and hiding is pointless.
+ * MODES
+ *   Staked — both players stake the same amount; the winner takes the pot minus the platform
+ *            fee (split 2/5 team, 2/5 host, 1/5 burn).
+ *   League — both players pay a small fixed entry fee into the weekly pot. Battles pay nobody
+ *            directly; wins are counted on-chain and after each week (Monday 00:00 UTC) the
+ *            top 3 take 60% / 20% / 10% of the pot, the rest goes to the league treasury.
+ *            Ranking: most counted wins, then FEWER league games played, then earliest to
+ *            reach their final win. Only the first MAX_COUNTED_WINS_PER_OPPONENT wins against
+ *            the same opponent count each week (anti self-play farming). Places nobody filled
+ *            roll into the pot of the week being played when the week is finalized.
+ *
+ * FLOW (both modes; one wallet transaction per player, no salt handling for anyone)
+ *   1. create      — player 1 pays and commits to a HIDDEN team (hash of salt + team).
+ *   2. joinGame    — player 2 pays and submits an OPEN team. Player 1 is already locked in,
+ *                    so there is nothing for player 2 to counter-pick.
  *   3. revealTeam1 — anyone holding the salt (normally the backend, automatically) opens
  *                    player 1's team. The commit binds player 1's address and ownership is
  *                    checked against player 1, so whoever submits it changes nothing.
  *   4. settle      — anyone submits the resolver's EIP-712-signed result (the battle itself uses
  *                    off-chain metadata + XP bonuses, so it cannot be computed here).
  *
- * Safety nets — no stake can be stuck forever, and no single key can take escrowed funds:
+ * SAFETY NETS — nothing can be stuck forever, and no single key can take escrowed funds:
  *   - Player 1 never revealed by the reveal deadline   -> player 2 wins (claimTimeout).
  *     (Otherwise player 1 could see player 2's open team and refuse to reveal a losing team.)
- *   - Revealed but no signed result by deadline+grace  -> both stakes refunded (claimTimeout).
+ *   - Revealed but no signed result by deadline+grace  -> both players refunded (claimTimeout).
  *   - Unjoined game                                    -> creator (or owner) cancels, refund.
- *   The owner cannot move escrowed stakes; rescueExcess only touches tokens above escrow.
- *   The resolver can only choose between the two players (or a tie) on fully revealed games.
+ *   - League weeks are finalized by anyone, in batches, and prizes are claimable forever.
+ *   The owner cannot move escrowed stakes, pots or prizes; rescueExcess only touches tokens
+ *   above escrow. The resolver can only choose between the two players (or a tie) on fully
+ *   revealed games.
  *
  * Fixes vs V1: unjoined games can no longer be "settled" for 2x stake; nobody can settle a
  * revealed game as a tie before the result exists; commits can't be swapped after the
- * opponent's team is known; cancelled/own games can't be joined; fees are snapshotted per game;
- * the burn share no longer reverts on tokens that refuse transfers to address(0).
+ * opponent's team is known; cancelled/own games can't be joined; the two teams can't share an
+ * NFT; fees are snapshotted per game; the burn share no longer reverts on tokens that refuse
+ * transfers to address(0).
  *
  * Team rules that need NFT metadata (restricted rarities, stats) are enforced by the resolver:
  * a team that breaks them forfeits.
@@ -54,6 +68,15 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
     uint32 public constant RESULT_GRACE = 7 days;
     address public constant DEAD = 0x000000000000000000000000000000000000dEaD;
 
+    /// League weeks start Monday 00:00 UTC (the Unix epoch was a Thursday, so offset 4 days).
+    uint256 public constant WEEK = 7 days;
+    uint256 public constant WEEK_OFFSET = 4 days;
+    uint8 public constant MAX_COUNTED_WINS_PER_OPPONENT = 3;
+    uint16 public constant PRIZE_1ST_BPS = 6000;
+    uint16 public constant PRIZE_2ND_BPS = 2000;
+    uint16 public constant PRIZE_3RD_BPS = 1000;
+    // Treasury gets the remaining 10% (plus rounding dust).
+
     bytes32 private constant DOMAIN_TYPEHASH =
         keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
     bytes32 private constant NAME_HASH = keccak256("CoreClash");
@@ -63,6 +86,11 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
         keccak256("Result(uint256 gameId,address winner,bytes32 commit1,bytes32 team2Hash)");
 
     // ---------------------------------------------------------------- types
+
+    enum Mode {
+        Staked,
+        League
+    }
 
     enum Status {
         None,
@@ -82,16 +110,19 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
     struct Game {
         address player1;
         uint64 createdAt;
-        uint16 feeBps; // snapshot at creation
+        uint16 feeBps; // snapshot at creation (Staked; always 0 for League)
         Status status;
         bool team1Revealed;
         address player2;
         uint64 revealDeadline;
         uint32 revealWindow; // snapshot at creation
         address stakeToken;
-        uint256 stakeAmount;
+        Mode mode;
+        uint256 stakeAmount; // per player: the stake (Staked) or the entry fee (League)
         bytes32 commit1;
         bytes32 team2Hash;
+        address[3] team2Contracts;
+        uint256[3] team2Ids;
     }
 
     struct TokenConfig {
@@ -101,13 +132,29 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
         uint128 feeMinPot; // no fee on pots below this
     }
 
+    struct PlayerWeek {
+        uint32 wins; // counted wins (per-opponent cap applied)
+        uint32 games; // league games settled this week (wins, losses, ties, forfeits)
+        uint64 lastWinAt; // when the last counted win landed (tie-break: earlier ranks higher)
+        bool listed;
+    }
+
+    struct WeekInfo {
+        uint256 pot;
+        uint32 scanned; // finalization progress through the week's player list
+        bool finalized;
+        address[3] top;
+        uint256[3] prizes;
+    }
+
     // ---------------------------------------------------------------- storage
 
     Game[] internal _games;
 
     mapping(address => TokenConfig) public tokenConfig;
     mapping(address => bool) public allowedCollection;
-    /// Stakes currently held for unsettled games, per token.
+    /// Everything held on behalf of players, per token: unsettled stakes/entries, league pots,
+    /// unclaimed prizes. rescueExcess can never dip into it.
     mapping(address => uint256) public escrowed;
 
     address public resolver;
@@ -116,13 +163,28 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
     uint16 public feeBps;
     uint32 public revealWindow = 48 hours;
 
+    address public leagueToken; // fixed once set, so pots never mix tokens
+    uint128 public leagueEntryFee; // per player per battle; 0 = league closed
+    address public leagueTreasury;
+
+    mapping(uint256 => WeekInfo) internal _weeks;
+    mapping(uint256 => address[]) internal _weekPlayers;
+    mapping(uint256 => mapping(address => PlayerWeek)) public playerWeek;
+    mapping(uint256 => mapping(address => mapping(address => uint8))) public countedWinsVs;
+    /// League prizes (and the treasury share) waiting to be claimed, in leagueToken.
+    mapping(address => uint256) public claimable;
+
     // ---------------------------------------------------------------- events
 
-    event GameCreated(uint256 indexed gameId, address indexed player1, address indexed stakeToken, uint256 stakeAmount, bytes32 commit1);
+    event GameCreated(uint256 indexed gameId, address indexed player1, Mode mode, address stakeToken, uint256 stakeAmount, bytes32 commit1);
     event GameJoined(uint256 indexed gameId, address indexed player2, address[3] nftContracts, uint256[3] nftIds, uint64 revealDeadline);
     event TeamRevealed(uint256 indexed gameId, address indexed player1, address[3] nftContracts, uint256[3] nftIds);
     event GameSettled(uint256 indexed gameId, address indexed winner, Outcome outcome, uint256 pot, uint256 fee);
     event GameCancelled(uint256 indexed gameId, address indexed by);
+
+    event LeagueResult(uint256 indexed week, uint256 indexed gameId, address indexed winner, bool winCounted);
+    event WeekFinalized(uint256 indexed week, uint256 pot, address[3] top, uint256[3] prizes, uint256 treasuryShare, uint256 rolledOver);
+    event PrizeClaimed(address indexed account, uint256 amount);
 
     event ResolverUpdated(address indexed previous, address indexed resolver);
     event WalletsUpdated(address teamWallet, address hostWallet);
@@ -130,6 +192,7 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
     event RevealWindowUpdated(uint32 revealWindow);
     event TokenConfigured(address indexed token, bool allowed, bool burnViaZero, uint128 minStake, uint128 feeMinPot);
     event CollectionConfigured(address indexed collection, bool allowed);
+    event LeagueConfigured(address token, uint128 entryFee, address treasury);
     event ExcessRescued(address indexed token, address indexed to, uint256 amount);
 
     // ---------------------------------------------------------------- errors
@@ -144,6 +207,7 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
     error CannotJoinOwnGame();
     error CollectionNotAllowed();
     error DuplicateNft();
+    error SharedNft();
     error NotNftOwner();
     error RevealClosed();
     error BadReveal();
@@ -154,16 +218,21 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
     error FeeTooHigh();
     error BadRevealWindow();
     error NothingToRescue();
+    error LeagueClosed();
+    error LeagueTokenFixed();
+    error WeekNotOver();
+    error AlreadyFinalized();
+    error NothingToClaim();
 
     // ---------------------------------------------------------------- constructor
 
-    constructor(address owner_, address resolver_, address teamWallet_, address hostWallet_)
-        Ownable(owner_)
-    {
+    /// The league treasury starts as the deployer (msg.sender); changeable via configureLeague.
+    constructor(address owner_, address resolver_, address teamWallet_, address hostWallet_) Ownable(owner_) {
         if (resolver_ == address(0) || teamWallet_ == address(0) || hostWallet_ == address(0)) revert ZeroAddress();
         resolver = resolver_;
         teamWallet = teamWallet_;
         hostWallet = hostWallet_;
+        leagueTreasury = msg.sender;
         emit ResolverUpdated(address(0), resolver_);
         emit WalletsUpdated(teamWallet_, hostWallet_);
         emit RevealWindowUpdated(revealWindow);
@@ -190,7 +259,7 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
         return keccak256(abi.encode(block.chainid, address(this), player, salt, nftContracts, nftIds));
     }
 
-    function teamHash(address[3] calldata nftContracts, uint256[3] calldata nftIds) public pure returns (bytes32) {
+    function teamHash(address[3] memory nftContracts, uint256[3] memory nftIds) public pure returns (bytes32) {
         return keccak256(abi.encode(nftContracts, nftIds));
     }
 
@@ -206,41 +275,48 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
         return keccak256(abi.encode(DOMAIN_TYPEHASH, NAME_HASH, VERSION_HASH, block.chainid, address(this)));
     }
 
+    function currentWeek() public view returns (uint256) {
+        return weekOf(block.timestamp);
+    }
+
+    function weekOf(uint256 timestamp) public pure returns (uint256) {
+        return (timestamp - WEEK_OFFSET) / WEEK;
+    }
+
+    function weekStart(uint256 week) public pure returns (uint256) {
+        return week * WEEK + WEEK_OFFSET;
+    }
+
+    function getWeek(uint256 week) external view returns (WeekInfo memory info, uint256 playerCount) {
+        return (_weeks[week], _weekPlayers[week].length);
+    }
+
+    function weekPlayers(uint256 week, uint256 offset, uint256 limit) external view returns (address[] memory out) {
+        address[] storage all = _weekPlayers[week];
+        if (offset >= all.length) return out;
+        uint256 end = offset + limit > all.length ? all.length : offset + limit;
+        out = new address[](end - offset);
+        for (uint256 i = offset; i < end; i++) out[i - offset] = all[i];
+    }
+
     // ---------------------------------------------------------------- game flow
 
     function createGame(address stakeToken, uint256 stakeAmount, bytes32 commit1)
         external
         nonReentrant
         whenNotPaused
-        returns (uint256 gameId)
+        returns (uint256)
     {
         TokenConfig memory cfg = tokenConfig[stakeToken];
         if (!cfg.allowed) revert TokenNotAllowed();
         if (stakeAmount == 0 || stakeAmount < cfg.minStake) revert StakeTooLow();
-        if (commit1 == bytes32(0)) revert EmptyCommit();
+        return _create(Mode.Staked, stakeToken, stakeAmount, feeBps, commit1);
+    }
 
-        _pull(stakeToken, msg.sender, stakeAmount);
-
-        gameId = _games.length;
-        _games.push(
-            Game({
-                player1: msg.sender,
-                createdAt: uint64(block.timestamp),
-                feeBps: feeBps,
-                status: Status.Open,
-                team1Revealed: false,
-                player2: address(0),
-                revealDeadline: 0,
-                revealWindow: revealWindow,
-                stakeToken: stakeToken,
-                stakeAmount: stakeAmount,
-                commit1: commit1,
-                team2Hash: bytes32(0)
-            })
-        );
-        escrowed[stakeToken] += stakeAmount;
-
-        emit GameCreated(gameId, msg.sender, stakeToken, stakeAmount, commit1);
+    /// League battle: pays the current entry fee in leagueToken.
+    function createLeagueGame(bytes32 commit1) external nonReentrant whenNotPaused returns (uint256) {
+        if (leagueEntryFee == 0 || leagueToken == address(0)) revert LeagueClosed();
+        return _create(Mode.League, leagueToken, leagueEntryFee, 0, commit1);
     }
 
     function joinGame(uint256 gameId, address[3] calldata nftContracts, uint256[3] calldata nftIds)
@@ -256,6 +332,8 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
         _pull(g.stakeToken, msg.sender, g.stakeAmount);
 
         g.player2 = msg.sender;
+        g.team2Contracts = nftContracts;
+        g.team2Ids = nftIds;
         g.team2Hash = teamHash(nftContracts, nftIds);
         g.revealDeadline = uint64(block.timestamp) + g.revealWindow;
         g.status = Status.Joined;
@@ -276,6 +354,12 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
         if (block.timestamp > g.revealDeadline) revert RevealClosed();
         if (computeCommit(g.player1, salt, nftContracts, nftIds) != g.commit1) revert BadReveal();
         _checkTeam(g.player1, nftContracts, nftIds);
+        // One person can't field the same NFTs on both sides by moving them between wallets.
+        for (uint256 i = 0; i < 3; i++) {
+            for (uint256 j = 0; j < 3; j++) {
+                if (nftContracts[i] == g.team2Contracts[j] && nftIds[i] == g.team2Ids[j]) revert SharedNft();
+            }
+        }
 
         g.team1Revealed = true;
         emit TeamRevealed(gameId, g.player1, nftContracts, nftIds);
@@ -289,7 +373,7 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
         if (winner != g.player1 && winner != g.player2 && winner != address(0)) revert BadWinner();
         if (ECDSA.recover(resultDigest(gameId, winner), signature) != resolver) revert BadSignature();
 
-        _payout(gameId, g, winner);
+        _resolve(gameId, g, winner);
     }
 
     /// Fallbacks once the reveal deadline has passed. Anyone may call.
@@ -299,7 +383,7 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
         if (block.timestamp <= g.revealDeadline) revert TooEarly();
 
         if (!g.team1Revealed) {
-            _payout(gameId, g, g.player2); // forfeit
+            _resolve(gameId, g, g.player2); // forfeit
         } else {
             if (block.timestamp <= uint256(g.revealDeadline) + RESULT_GRACE) revert TooEarly();
             _refundBoth(gameId, g);
@@ -314,6 +398,40 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
 
     function forceCancelUnjoinedGame(uint256 gameId) external onlyOwner nonReentrant {
         _cancel(gameId, _games[gameId]);
+    }
+
+    // ---------------------------------------------------------------- league weeks
+
+    /// Ranks a finished week. Anyone may call; processes up to maxPlayers per call so a busy
+    /// week can be finalized over several transactions. The week's stats are frozen once it
+    /// has ended (results settling later count toward the week they settle in).
+    function finalizeWeek(uint256 week, uint256 maxPlayers) external nonReentrant {
+        if (week >= currentWeek()) revert WeekNotOver();
+        WeekInfo storage w = _weeks[week];
+        if (w.finalized) revert AlreadyFinalized();
+
+        address[] storage players = _weekPlayers[week];
+        uint256 end = w.scanned + maxPlayers;
+        if (end > players.length) end = players.length;
+        address[3] memory top = w.top;
+        for (uint256 i = w.scanned; i < end; i++) {
+            _considerForTop(week, players[i], top);
+        }
+        w.top = top;
+        w.scanned = uint32(end);
+
+        if (end == players.length) _distributeWeek(week, w);
+    }
+
+    /// Pays out a prize (or the treasury share). Anyone may trigger it for an account — the
+    /// tokens always go to that account — so the backend can auto-claim for winners.
+    function claimPrize(address account) external nonReentrant {
+        uint256 amount = claimable[account];
+        if (amount == 0) revert NothingToClaim();
+        claimable[account] = 0;
+        escrowed[leagueToken] -= amount;
+        IERC20(leagueToken).safeTransfer(account, amount);
+        emit PrizeClaimed(account, amount);
     }
 
     // ---------------------------------------------------------------- admin
@@ -361,7 +479,19 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
         emit CollectionConfigured(collection, allowed);
     }
 
-    /// Pauses new games (create/join) only. Reveals, settlement, timeouts and cancels keep working.
+    /// League token is fixed after the first call. entryFee applies to league games created
+    /// after the call; 0 closes the league to new games (existing ones still settle).
+    function configureLeague(address token, uint128 entryFee, address treasury) external onlyOwner {
+        if (token == address(0) || treasury == address(0)) revert ZeroAddress();
+        if (leagueToken != address(0) && token != leagueToken) revert LeagueTokenFixed();
+        leagueToken = token;
+        leagueEntryFee = entryFee;
+        leagueTreasury = treasury;
+        emit LeagueConfigured(token, entryFee, treasury);
+    }
+
+    /// Pauses new games (create/join) only. Reveals, settlement, timeouts, cancels, week
+    /// finalization and prize claims keep working.
     function pause() external onlyOwner {
         _pause();
     }
@@ -370,7 +500,7 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
         _unpause();
     }
 
-    /// Recover tokens sent here by mistake. Can never touch escrowed stakes.
+    /// Recover tokens sent here by mistake. Can never touch escrowed stakes, pots or prizes.
     function rescueExcess(address token, address to) external onlyOwner nonReentrant {
         if (to == address(0)) revert ZeroAddress();
         uint256 bal = IERC20(token).balanceOf(address(this));
@@ -386,7 +516,30 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
         revert();
     }
 
-    // ---------------------------------------------------------------- internal
+    // ---------------------------------------------------------------- internal: games
+
+    function _create(Mode mode, address token, uint256 amount, uint16 gameFeeBps, bytes32 commit1)
+        internal
+        returns (uint256 gameId)
+    {
+        if (commit1 == bytes32(0)) revert EmptyCommit();
+        _pull(token, msg.sender, amount);
+
+        gameId = _games.length;
+        Game storage g = _games.push();
+        g.player1 = msg.sender;
+        g.createdAt = uint64(block.timestamp);
+        g.feeBps = gameFeeBps;
+        g.status = Status.Open;
+        g.revealWindow = revealWindow;
+        g.stakeToken = token;
+        g.mode = mode;
+        g.stakeAmount = amount;
+        g.commit1 = commit1;
+        escrowed[token] += amount;
+
+        emit GameCreated(gameId, msg.sender, mode, token, amount, commit1);
+    }
 
     function _pull(address token, address from, uint256 amount) internal {
         uint256 before = IERC20(token).balanceOf(address(this));
@@ -421,8 +574,21 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
         emit GameSettled(gameId, address(0), Outcome.Refund, g.stakeAmount * 2, 0);
     }
 
-    function _payout(uint256 gameId, Game storage g, address winner) internal {
+    function _resolve(uint256 gameId, Game storage g, address winner) internal {
         g.status = Status.Settled;
+        Outcome outcome = winner == address(0)
+            ? Outcome.Tie
+            : (winner == g.player2 && !g.team1Revealed ? Outcome.Forfeit : Outcome.Win);
+
+        if (g.mode == Mode.League) {
+            _recordLeague(gameId, g, winner);
+            emit GameSettled(gameId, winner, outcome, g.stakeAmount * 2, 0);
+        } else {
+            _payoutStaked(gameId, g, winner, outcome);
+        }
+    }
+
+    function _payoutStaked(uint256 gameId, Game storage g, address winner, Outcome outcome) internal {
         IERC20 token = IERC20(g.stakeToken);
         uint256 pot = g.stakeAmount * 2;
         escrowed[g.stakeToken] -= pot;
@@ -442,16 +608,93 @@ contract CoreClashGameV2 is Ownable2Step, ReentrancyGuard, Pausable {
         }
 
         uint256 payout = pot - fee;
-        Outcome outcome;
         if (winner == address(0)) {
             uint256 half = payout / 2;
             token.safeTransfer(g.player1, half);
             token.safeTransfer(g.player2, payout - half);
-            outcome = Outcome.Tie;
         } else {
             token.safeTransfer(winner, payout);
-            outcome = (winner == g.player2 && !g.team1Revealed) ? Outcome.Forfeit : Outcome.Win;
         }
         emit GameSettled(gameId, winner, outcome, pot, fee);
+    }
+
+    // ---------------------------------------------------------------- internal: league
+
+    /// Both entries move from game escrow into the current week's pot (still escrowed).
+    function _recordLeague(uint256 gameId, Game storage g, address winner) internal {
+        uint256 week = currentWeek();
+        _weeks[week].pot += g.stakeAmount * 2;
+
+        PlayerWeek storage p1 = _touchPlayer(week, g.player1);
+        PlayerWeek storage p2 = _touchPlayer(week, g.player2);
+        p1.games += 1;
+        p2.games += 1;
+
+        bool counted;
+        if (winner != address(0)) {
+            address loser = winner == g.player1 ? g.player2 : g.player1;
+            uint8 already = countedWinsVs[week][winner][loser];
+            if (already < MAX_COUNTED_WINS_PER_OPPONENT) {
+                countedWinsVs[week][winner][loser] = already + 1;
+                PlayerWeek storage w = winner == g.player1 ? p1 : p2;
+                w.wins += 1;
+                w.lastWinAt = uint64(block.timestamp);
+                counted = true;
+            }
+        }
+        emit LeagueResult(week, gameId, winner, counted);
+    }
+
+    function _touchPlayer(uint256 week, address player) internal returns (PlayerWeek storage p) {
+        p = playerWeek[week][player];
+        if (!p.listed) {
+            p.listed = true;
+            _weekPlayers[week].push(player);
+        }
+    }
+
+    /// a ranks strictly above b: more wins, then fewer games, then earlier last win.
+    /// Fully equal players keep their earlier list position (first to play that week).
+    function _ranksAbove(PlayerWeek storage a, PlayerWeek storage b) internal view returns (bool) {
+        if (a.wins != b.wins) return a.wins > b.wins;
+        if (a.games != b.games) return a.games < b.games;
+        return a.lastWinAt < b.lastWinAt;
+    }
+
+    function _considerForTop(uint256 week, address player, address[3] memory top) internal view {
+        PlayerWeek storage p = playerWeek[week][player];
+        if (p.wins == 0) return;
+        for (uint256 pos = 0; pos < 3; pos++) {
+            if (top[pos] == address(0) || _ranksAbove(p, playerWeek[week][top[pos]])) {
+                for (uint256 k = 2; k > pos; k--) top[k] = top[k - 1];
+                top[pos] = player;
+                return;
+            }
+        }
+    }
+
+    function _distributeWeek(uint256 week, WeekInfo storage w) internal {
+        w.finalized = true;
+        uint256 pot = w.pot;
+        uint16[3] memory bps = [PRIZE_1ST_BPS, PRIZE_2ND_BPS, PRIZE_3RD_BPS];
+        uint256 rolled;
+        uint256 paid;
+        uint256[3] memory prizes;
+        for (uint256 i = 0; i < 3; i++) {
+            uint256 share = (pot * bps[i]) / 10_000;
+            paid += share;
+            if (w.top[i] != address(0)) {
+                prizes[i] = share;
+                claimable[w.top[i]] += share;
+            } else {
+                rolled += share;
+            }
+        }
+        w.prizes = prizes;
+        uint256 treasuryShare = pot - paid;
+        if (treasuryShare > 0) claimable[leagueTreasury] += treasuryShare;
+        // Unfilled places roll into the week being played now (never an already-finalized one).
+        if (rolled > 0) _weeks[currentWeek()].pot += rolled;
+        emit WeekFinalized(week, pot, w.top, prizes, treasuryShare, rolled);
     }
 }
