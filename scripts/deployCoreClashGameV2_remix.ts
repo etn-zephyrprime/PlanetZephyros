@@ -6,6 +6,7 @@
 //       Solidity: 0.8.24, optimization enabled (200 runs), EVM Version: london, viaIR enabled.
 //     London, not cancun: Electroneum's EVM does not support PUSH0/MCOPY (see hardhat.config.js).
 //     If USE_MOCKS is true, also compile contracts/coreclash/mocks/CoreClashMocks.sol.
+//     Fill in the CLUB amounts below first (the script stops until you do).
 //  2. Set RESOLVER below to the address of a FRESH backend key. Don't reuse the V1 backend key
 //     (0x21e00566…). The resolver signs game results. It can only choose between the two
 //     players of a fully revealed game and can never move escrowed stakes, but it still
@@ -39,13 +40,22 @@ const REVEAL_WINDOW_SECONDS: number = 48 * 3600 // safety net only: the backend 
 const CORE_MIN_STAKE: string = '1'
 const CORE_FEE_MIN_POT: string = '10' // V1's threshold: no fee on pots under 10 CORE
 
-// Weekly league mode: each player pays LEAGUE_ENTRY_FEE (whole CORE) per battle into the weekly pot;
-// weekly top 3 by wins get 60% / 20% / 10%, the rest goes to LEAGUE_TREASURY. '' = the deployer
-// wallet. Set the fee to '0' to deploy with the league closed. The token can't be changed later.
-const LEAGUE_ENTRY_FEE: string = '1'
+// CLUB stake config (staked mode). CLUB rejects transfer(address(0)), so its burn share goes to
+// 0x...dEaD (same as ArgusV2's CLUB burn). Whole CLUB. REQUIRED: CLUB isn't priced like CORE,
+// so pick amounts of similar value — the script refuses to run while these are ''.
+const CLUB_MIN_STAKE: string = ''
+const CLUB_FEE_MIN_POT: string = ''
+
+// Weekly league mode: each player pays the token's entry fee per battle into that token's weekly
+// pot. A battle is always CORE vs CORE or CLUB vs CLUB. ONE leaderboard: the weekly top 3 by wins
+// get 60% / 20% / 10% of EACH pot, the rest goes to LEAGUE_TREASURY ('' = the deployer wallet).
+// Whole tokens; '0' = that token's league closed.
+const CORE_LEAGUE_ENTRY_FEE: string = '1'
+const CLUB_LEAGUE_ENTRY_FEE: string = '' // REQUIRED, see above
 const LEAGUE_TREASURY: string = ''
 
 const MAINNET_CORE: string = '0x309B916b3A90cb3E071697Ea9680e9217A30066f'
+const MAINNET_CLUB: string = '0xC9FC4AB00911793D99b5c7Bd01f01203C21D4131'
 const MAINNET_COLLECTIONS: { [label: string]: string } = {
   'Verdant Kin (VKIN)': '0x3fc7665B1F6033FF901405CdDF31C2E04B8A2AB4',
   'Verdant Queen (VQLE)': '0x8cFBB04c54d35e2e8471Ad9040D40D73C08136f0',
@@ -63,6 +73,9 @@ const waitTx = async (tx: any) => {
 
 ;(async () => {
   try {
+    if (CLUB_MIN_STAKE === '' || CLUB_FEE_MIN_POT === '' || CLUB_LEAGUE_ENTRY_FEE === '') {
+      throw new Error('Set CLUB_MIN_STAKE, CLUB_FEE_MIN_POT and CLUB_LEAGUE_ENTRY_FEE at the top of this script.')
+    }
     if (RESOLVER === ZERO_ADDRESS) {
       throw new Error('Set RESOLVER at the top of this script (address of the new backend key) before running.')
     }
@@ -81,17 +94,21 @@ const waitTx = async (tx: any) => {
     console.log(`Chain id ${chainId}${chainId === TESTNET_CHAIN_ID ? ' (testnet)' : ''}`)
 
     let core: string = MAINNET_CORE
+    let club: string = MAINNET_CLUB
     let collections: { [label: string]: string } = MAINNET_COLLECTIONS
 
     if (USE_MOCKS) {
       const coreMock = await deploy('CCMockZeroBurnToken', [])
+      const clubMock = await deploy('CCMockToken', ['Club', 'CLUB'])
       const nftMock = await deploy('CCMockNFT', [])
       const me = await coreMock.signer.getAddress()
       await waitTx(coreMock.mint(me, ethers.utils.parseEther('100000')))
+      await waitTx(clubMock.mint(me, ethers.utils.parseEther('1000000')))
+      club = clubMock.address
       for (let id = 1; id <= 6; id++) await waitTx(nftMock.mint(me, id))
       core = coreMock.address
       collections = { 'Mock NFT': nftMock.address }
-      console.log(`Mocks: CORE ${core} (100k minted to you), NFT ${nftMock.address} (ids 1-6 minted to you)`)
+      console.log(`Mocks: CORE ${core} (100k minted to you), CLUB ${club} (1M minted to you), NFT ${nftMock.address} (ids 1-6 minted to you)`)
       console.log('Mint more to a second test wallet with mint(address, ...) on each mock to play both sides.')
     }
 
@@ -110,21 +127,34 @@ const waitTx = async (tx: any) => {
         ethers.utils.parseEther(CORE_FEE_MIN_POT),
       ),
     )
+    await waitTx(
+      game.configureToken(
+        club,
+        true,
+        false,
+        ethers.utils.parseEther(CLUB_MIN_STAKE),
+        ethers.utils.parseEther(CLUB_FEE_MIN_POT),
+      ),
+    )
     for (const [label, address] of Object.entries(collections)) {
       await waitTx(game.setCollection(address, true))
       console.log(`Collection allowed: ${label} ${address}`)
     }
     const treasury = LEAGUE_TREASURY === '' ? signerAddress : LEAGUE_TREASURY
-    await waitTx(game.configureLeague(core, ethers.utils.parseEther(LEAGUE_ENTRY_FEE), treasury))
-    console.log(`League: entry ${LEAGUE_ENTRY_FEE} CORE per player, treasury ${treasury}`)
+    await waitTx(game.configureLeagueToken(core, ethers.utils.parseEther(CORE_LEAGUE_ENTRY_FEE)))
+    await waitTx(game.configureLeagueToken(club, ethers.utils.parseEther(CLUB_LEAGUE_ENTRY_FEE)))
+    await waitTx(game.setLeagueTreasury(treasury))
+    console.log(`League: entry ${CORE_LEAGUE_ENTRY_FEE} CORE / ${CLUB_LEAGUE_ENTRY_FEE} CLUB per player, treasury ${treasury}`)
     await waitTx(game.setFeeBps(FEE_BPS))
     await waitTx(game.setRevealWindow(REVEAL_WINDOW_SECONDS))
-    console.log(`Configured: fee ${FEE_BPS} bps, reveal window ${REVEAL_WINDOW_SECONDS}s, CORE min stake ${CORE_MIN_STAKE}`)
+    console.log(`Configured: fee ${FEE_BPS} bps, reveal window ${REVEAL_WINDOW_SECONDS}s, min stake ${CORE_MIN_STAKE} CORE / ${CLUB_MIN_STAKE} CLUB`)
 
     // Read back so a silent misconfiguration shows up here, not in the first real game.
     const cfg = await game.tokenConfig(core)
     if (!cfg.allowed || !cfg.burnViaZero) throw new Error('CORE token config did not apply')
-    if ((await game.leagueToken()).toLowerCase() !== core.toLowerCase()) throw new Error('League token mismatch')
+    const clubCfg = await game.tokenConfig(club)
+    if (!clubCfg.allowed || clubCfg.burnViaZero) throw new Error('CLUB token config did not apply')
+    if (!(await game.isLeagueToken(core)) || !(await game.isLeagueToken(club))) throw new Error('League tokens did not apply')
     if ((await game.resolver()).toLowerCase() !== RESOLVER.toLowerCase()) throw new Error('Resolver mismatch')
     for (const address of Object.values(collections)) {
       if (!(await game.allowedCollection(address))) throw new Error(`Collection ${address} not allowed`)

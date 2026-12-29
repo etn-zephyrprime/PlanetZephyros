@@ -3,12 +3,16 @@ const { ethers } = require("hardhat");
 const { time } = require("@nomicfoundation/hardhat-network-helpers");
 const { E, ZERO, Outcome, Status, deployFixture, commitFor, signResult } = require("./helpers");
 
-const ENTRY = E(1);
+const ENTRY = E(1); // CORE entry
+const CLUB_ENTRY = E(10); // the "other" mock stands in for CLUB (rejects transfer to address(0), like CLUB)
 let saltCounter = 1000n;
 
 async function leagueFixture() {
   const f = await deployFixture();
-  await f.game.configureLeague(f.core, ENTRY, f.treasury.address);
+  await f.game.configureLeagueToken(f.core, ENTRY);
+  await f.game.configureLeagueToken(f.other, CLUB_ENTRY);
+  await f.game.setLeagueTreasury(f.treasury.address);
+  f.club = f.other;
   // Start each test at the beginning of a fresh league week so nothing straddles a boundary.
   const next = (await f.game.currentWeek()) + 1n;
   await time.increaseTo(await f.game.weekStart(next) + 60n);
@@ -16,11 +20,11 @@ async function leagueFixture() {
 }
 
 // p1 creates a league game, p2 joins, backend reveals, resolver result settles. winner: signer or null (tie).
-async function battle(f, p1, t1, p2, t2, winner) {
+async function battle(f, p1, t1, p2, t2, winner, token = f.core) {
   const { game, resolver } = f;
   const salt = saltCounter++;
   const id = await game.gamesLength();
-  await game.connect(p1).createLeagueGame(await commitFor(game, p1, salt, t1));
+  await game.connect(p1).createLeagueGame(token, await commitFor(game, p1, salt, t1));
   await game.connect(p2).joinGame(id, t2.contracts, t2.ids);
   await game.revealTeam1(id, salt, t1.contracts, t1.ids);
   const w = winner ? winner.address : ZERO;
@@ -49,8 +53,7 @@ describe("CoreClashGameV2 — weekly league", function () {
     const id = await battle(f, alice, aliceTeam, bob, bobTeam, alice);
     expect(await core.balanceOf(alice)).to.equal(a0 - ENTRY);
     expect(await core.balanceOf(bob)).to.equal(b0 - ENTRY);
-    const [info] = await game.getWeek(await game.currentWeek());
-    expect(info.pot).to.equal(E(2));
+    expect(await game.weekPot(await game.currentWeek(), core)).to.equal(E(2));
     expect(await game.escrowed(core)).to.equal(E(2));
     expect((await game.getGame(id)).status).to.equal(Status.Settled);
   });
@@ -76,18 +79,20 @@ describe("CoreClashGameV2 — weekly league", function () {
     await expect(game.finalizeWeek(week, 100)).to.emit(game, "WeekFinalized");
     const [info] = await game.getWeek(week);
     expect(info.top).to.deep.equal([alice.address, bob.address, carol.address]);
-    expect(info.prizes).to.deep.equal([E(12), E(4), E(2)]);
-    expect(await game.claimable(treasury)).to.equal(E(2));
+    expect(await game.claimable(alice, core)).to.equal(E(12));
+    expect(await game.claimable(bob, core)).to.equal(E(4));
+    expect(await game.claimable(carol, core)).to.equal(E(2));
+    expect(await game.claimable(treasury, core)).to.equal(E(2));
     await expect(game.finalizeWeek(week, 100)).to.be.revertedWithCustomError(game, "AlreadyFinalized");
 
     // Anyone can trigger a claim; the tokens go to the winner.
     const a0 = await core.balanceOf(alice);
-    await game.connect(dave).claimPrize(alice.address);
+    await game.connect(dave).claimPrize(alice.address, core);
     expect(await core.balanceOf(alice) - a0).to.equal(E(12));
-    await expect(game.claimPrize(alice.address)).to.be.revertedWithCustomError(game, "NothingToClaim");
-    await game.claimPrize(bob.address);
-    await game.claimPrize(carol.address);
-    await game.claimPrize(treasury.address);
+    await expect(game.claimPrize(alice.address, core)).to.be.revertedWithCustomError(game, "NothingToClaim");
+    await game.claimPrize(bob.address, core);
+    await game.claimPrize(carol.address, core);
+    await game.claimPrize(treasury.address, core);
     expect(await core.balanceOf(treasury)).to.equal(E(2));
     expect(await game.escrowed(core)).to.equal(0);
     expect(await core.balanceOf(game)).to.equal(0);
@@ -168,18 +173,15 @@ describe("CoreClashGameV2 — weekly league", function () {
 
   it("unfilled places roll into the week being played", async function () {
     const f = await leagueFixture();
-    const { game, alice, bob, treasury, aliceTeam, bobTeam } = f;
+    const { game, core, alice, bob, treasury, aliceTeam, bobTeam } = f;
     await battle(f, alice, aliceTeam, bob, bobTeam, alice); // only one player with wins; pot 2
     const week = await game.currentWeek();
     await endWeek(f);
     await endWeek(f); // finalize late: two weeks on
     await game.finalizeWeek(week, 100);
-    const [info] = await game.getWeek(week);
-    expect(info.prizes).to.deep.equal([E("1.2"), 0n, 0n]);
-    expect(await game.claimable(alice)).to.equal(E("1.2"));
-    expect(await game.claimable(treasury)).to.equal(E("0.2"));
-    const [now] = await game.getWeek(await game.currentWeek());
-    expect(now.pot).to.equal(E("0.6"));
+    expect(await game.claimable(alice, core)).to.equal(E("1.2"));
+    expect(await game.claimable(treasury, core)).to.equal(E("0.2"));
+    expect(await game.weekPot(await game.currentWeek(), core)).to.equal(E("0.6"));
   });
 
   it("an empty week finalizes cleanly", async function () {
@@ -193,22 +195,22 @@ describe("CoreClashGameV2 — weekly league", function () {
 
   it("results count toward the week they SETTLE in", async function () {
     const f = await leagueFixture();
-    const { game, resolver, alice, bob, aliceTeam, bobTeam } = f;
+    const { game, core, resolver, alice, bob, aliceTeam, bobTeam } = f;
     const week = await game.currentWeek();
-    await game.connect(alice).createLeagueGame(await commitFor(game, alice, 1n, aliceTeam));
+    await game.connect(alice).createLeagueGame(f.core, await commitFor(game, alice, 1n, aliceTeam));
     await game.connect(bob).joinGame(0, bobTeam.contracts, bobTeam.ids);
     await game.revealTeam1(0, 1n, aliceTeam.contracts, aliceTeam.ids);
     await endWeek(f);
     await game.settle(0, alice.address, await signResult(game, resolver, 0, alice.address));
-    expect((await game.getWeek(week))[0].pot).to.equal(0);
-    expect((await game.getWeek(week + 1n))[0].pot).to.equal(E(2));
+    expect(await game.weekPot(week, core)).to.equal(0);
+    expect(await game.weekPot(week + 1n, core)).to.equal(E(2));
     expect((await game.playerWeek(week + 1n, alice)).wins).to.equal(1);
   });
 
   it("forfeit counts as a win for player 2", async function () {
     const f = await leagueFixture();
     const { game, alice, bob, aliceTeam, bobTeam } = f;
-    await game.connect(alice).createLeagueGame(await commitFor(game, alice, 1n, aliceTeam));
+    await game.connect(alice).createLeagueGame(f.core, await commitFor(game, alice, 1n, aliceTeam));
     await game.connect(bob).joinGame(0, bobTeam.contracts, bobTeam.ids);
     await time.increase(48 * 3600 + 1);
     await expect(game.claimTimeout(0)).to.emit(game, "GameSettled").withArgs(0, bob.address, Outcome.Forfeit, E(2), 0);
@@ -221,9 +223,9 @@ describe("CoreClashGameV2 — weekly league", function () {
     const f = await leagueFixture();
     const { game, core, alice, bob, aliceTeam, bobTeam } = f;
     const a0 = await core.balanceOf(alice), b0 = await core.balanceOf(bob);
-    await game.connect(alice).createLeagueGame(await commitFor(game, alice, 1n, aliceTeam));
+    await game.connect(alice).createLeagueGame(f.core, await commitFor(game, alice, 1n, aliceTeam));
     await game.connect(alice).cancelUnjoinedGame(0);
-    await game.connect(alice).createLeagueGame(await commitFor(game, alice, 2n, aliceTeam));
+    await game.connect(alice).createLeagueGame(f.core, await commitFor(game, alice, 2n, aliceTeam));
     await game.connect(bob).joinGame(1, bobTeam.contracts, bobTeam.ids);
     await game.revealTeam1(1, 2n, aliceTeam.contracts, aliceTeam.ids);
     await time.increase(48 * 3600 + 7 * 86400 + 2);
@@ -237,25 +239,26 @@ describe("CoreClashGameV2 — weekly league", function () {
     const f = await leagueFixture();
     const { game, kin, alice, bob, aliceTeam } = f;
     // alice commits {1,2,3}, moves them to her 2nd wallet (bob) to join, then moves them back.
-    await game.connect(alice).createLeagueGame(await commitFor(game, alice, 1n, aliceTeam));
+    await game.connect(alice).createLeagueGame(f.core, await commitFor(game, alice, 1n, aliceTeam));
     for (const id of [1, 2, 3]) await kin.connect(alice).transferFrom(alice.address, bob.address, id);
     await game.connect(bob).joinGame(0, aliceTeam.contracts, aliceTeam.ids);
     for (const id of [1, 2, 3]) await kin.connect(bob).transferFrom(bob.address, alice.address, id);
     await expect(game.revealTeam1(0, 1n, aliceTeam.contracts, aliceTeam.ids)).to.be.revertedWithCustomError(game, "SharedNft");
   });
 
-  it("entry fee is snapshotted per game; 0 closes the league; token is fixed", async function () {
+  it("entry fee is snapshotted per game; 0 closes that token's league", async function () {
     const f = await leagueFixture();
-    const { game, core, other, treasury, alice, bob, aliceTeam, bobTeam } = f;
-    await game.connect(alice).createLeagueGame(await commitFor(game, alice, 1n, aliceTeam));
-    await game.configureLeague(core, E(5), treasury.address);
+    const { game, core, alice, bob, aliceTeam, bobTeam } = f;
+    await game.connect(alice).createLeagueGame(f.core, await commitFor(game, alice, 1n, aliceTeam));
+    await game.configureLeagueToken(core, E(5));
     const b0 = await core.balanceOf(bob);
     await game.connect(bob).joinGame(0, bobTeam.contracts, bobTeam.ids);
     expect(b0 - (await core.balanceOf(bob))).to.equal(ENTRY);
-    await game.configureLeague(core, 0, treasury.address);
-    await expect(game.connect(alice).createLeagueGame(await commitFor(game, alice, 2n, aliceTeam)))
+    await game.configureLeagueToken(core, 0);
+    await expect(game.connect(alice).createLeagueGame(f.core, await commitFor(game, alice, 2n, aliceTeam)))
       .to.be.revertedWithCustomError(game, "LeagueClosed");
-    await expect(game.configureLeague(other, ENTRY, treasury.address)).to.be.revertedWithCustomError(game, "LeagueTokenFixed");
+    await expect(game.connect(alice).createLeagueGame(f.stray, await commitFor(game, alice, 3n, aliceTeam)))
+      .to.be.revertedWithCustomError(game, "LeagueClosed");
   });
 
   it("treasury defaults to the deployer", async function () {
@@ -286,5 +289,92 @@ describe("CoreClashGameV2 — weekly league", function () {
     await game.settle(id, bob.address, await signResult(game, resolver, id, bob.address));
     expect(await core.balanceOf(team)).to.equal(E(4));
     expect(await game.escrowed(core)).to.equal(E(2)); // only the league pot remains
+  });
+
+  describe("CORE + CLUB", function () {
+    it("a battle is always one token: player 2 pays exactly player 1's token and amount", async function () {
+      const f = await leagueFixture();
+      const { game, core, club, alice, bob, aliceTeam, bobTeam } = f;
+      const c0 = await core.balanceOf(bob), k0 = await club.balanceOf(bob);
+      await game.connect(alice).createLeagueGame(club, await commitFor(game, alice, 1n, aliceTeam));
+      await game.connect(bob).joinGame(0, bobTeam.contracts, bobTeam.ids);
+      expect(await core.balanceOf(bob)).to.equal(c0);
+      expect(k0 - (await club.balanceOf(bob))).to.equal(CLUB_ENTRY);
+      // same for staked games
+      await game.connect(alice).createGame(club, E(50), await commitFor(game, alice, 2n, aliceTeam));
+      await game.connect(bob).joinGame(1, bobTeam.contracts, bobTeam.ids);
+      expect(await core.balanceOf(bob)).to.equal(c0);
+      expect(k0 - (await club.balanceOf(bob))).to.equal(CLUB_ENTRY + E(50));
+    });
+
+    it("each token has its own pot; one leaderboard; each place is paid its share of every pot", async function () {
+      const f = await leagueFixture();
+      const { game, core, club, alice, bob, carol, dave, treasury, aliceTeam, bobTeam, carolTeam, daveTeam } = f;
+      // wins count the same whichever token the battle was in
+      await battle(f, alice, aliceTeam, bob, bobTeam, alice, core);
+      await battle(f, alice, aliceTeam, carol, carolTeam, alice, club);
+      await battle(f, bob, bobTeam, dave, daveTeam, bob, club);
+      await battle(f, carol, carolTeam, dave, daveTeam, carol, core);
+      await battle(f, alice, aliceTeam, dave, daveTeam, alice, club);
+      await battle(f, bob, bobTeam, carol, carolTeam, bob, core);
+      // alice 3W, bob 2W, carol 1W, dave 0W. CORE pot = 3 battles * 2 = 6; CLUB pot = 3 * 20 = 60
+      const week = await game.currentWeek();
+      const [tokens, pots] = await game.weekPots(week);
+      expect(tokens).to.deep.equal([core.target, club.target]);
+      expect(pots).to.deep.equal([E(6), E(60)]);
+      await endWeek(f);
+      await game.finalizeWeek(week, 100);
+      expect((await game.getWeek(week))[0].top).to.deep.equal([alice.address, bob.address, carol.address]);
+      expect(await game.claimable(alice, core)).to.equal(E("3.6"));
+      expect(await game.claimable(alice, club)).to.equal(E(36));
+      expect(await game.claimable(bob, club)).to.equal(E(12));
+      expect(await game.claimable(carol, club)).to.equal(E(6));
+      expect(await game.claimable(treasury, club)).to.equal(E(6));
+      const k0 = await club.balanceOf(alice);
+      await game.claimPrize(alice.address, club);
+      expect(await club.balanceOf(alice) - k0).to.equal(E(36));
+    });
+
+    it("the per-opponent cap counts across both tokens", async function () {
+      const f = await leagueFixture();
+      const { game, core, club, alice, bob, aliceTeam, bobTeam } = f;
+      await battle(f, alice, aliceTeam, bob, bobTeam, alice, core);
+      await battle(f, alice, aliceTeam, bob, bobTeam, alice, club);
+      await battle(f, alice, aliceTeam, bob, bobTeam, alice, core);
+      await battle(f, alice, aliceTeam, bob, bobTeam, alice, club);
+      expect((await game.playerWeek(await game.currentWeek(), alice)).wins).to.equal(3);
+    });
+
+    it("unfilled places roll over per token", async function () {
+      const f = await leagueFixture();
+      const { game, core, club, alice, bob, aliceTeam, bobTeam } = f;
+      await battle(f, alice, aliceTeam, bob, bobTeam, alice, club); // CLUB pot 20, CORE pot 0
+      const week = await game.currentWeek();
+      await endWeek(f);
+      await game.finalizeWeek(week, 100);
+      const now = await game.currentWeek();
+      expect(await game.weekPot(now, club)).to.equal(E(6)); // 20% + 10%
+      expect(await game.weekPot(now, core)).to.equal(0);
+    });
+
+    it("a closed league token's existing pot is still paid out", async function () {
+      const f = await leagueFixture();
+      const { game, club, alice, bob, aliceTeam, bobTeam } = f;
+      await battle(f, alice, aliceTeam, bob, bobTeam, alice, club);
+      await game.configureLeagueToken(club, 0);
+      const week = await game.currentWeek();
+      await endWeek(f);
+      await game.finalizeWeek(week, 100);
+      expect(await game.claimable(alice, club)).to.equal(E(12));
+    });
+
+    it("at most 4 league tokens", async function () {
+      const f = await leagueFixture();
+      const { game, feeTok, stray, kin } = f;
+      await game.configureLeagueToken(feeTok, 1);
+      await game.configureLeagueToken(stray, 1);
+      await expect(game.configureLeagueToken(kin, 1)).to.be.revertedWithCustomError(game, "TooManyLeagueTokens");
+      await game.configureLeagueToken(stray, 2); // re-configuring an existing one is fine
+    });
   });
 });

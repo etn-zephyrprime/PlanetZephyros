@@ -60,3 +60,12 @@ contract CCMockFeeToken is ERC20 {
         super._update(from, to, value);
     }
 }
+
+/// @dev Test-only plain OZ ERC20 (rejects transfer(address(0)), like CLUB). Open mint.
+contract CCMockToken is ERC20 {
+    constructor(string memory n, string memory s) ERC20(n, s) {}
+
+    function mint(address to, uint256 amount) external {
+        _mint(to, amount);
+    }
+}
