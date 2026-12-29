@@ -124,6 +124,15 @@ module.exports = {
           evmVersion: "london",
         },
       },
+      // CoreClashGameV2 + its test mocks: London target, same Electroneum no-PUSH0/MCOPY reason.
+      "contracts/coreclash/CoreClashGameV2.sol": {
+        version: SOLC_VERSION,
+        settings: { optimizer: { enabled: true, runs: 200 }, viaIR: true, evmVersion: "london" },
+      },
+      "contracts/coreclash/mocks/CoreClashMocks.sol": {
+        version: SOLC_VERSION,
+        settings: { optimizer: { enabled: true, runs: 200 }, viaIR: true, evmVersion: "london" },
+      },
       // ZephyrosFlashArb (bot executor) + its test mocks: London target, same Electroneum no-PUSH0/MCOPY reason.
       "contracts/arb/ZephyrosFlashArb.sol": {
         version: SOLC_VERSION,
